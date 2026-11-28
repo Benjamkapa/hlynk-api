@@ -82,6 +82,53 @@ function isBlocked(ip, blocklist) {
   return false;
 }
 
+// ─── Auto-block helper (persists suspicious IPs to params.json) ───────────────
+
+const _recentlyQueuedIPs = new Set();
+let _writeQueue = Promise.resolve();
+
+/**
+ * Permanently add a suspicious IP to `blocked_ip_ranges` in params.json.
+ * Safe against concurrent calls, loopback IPs, and whitelisted admin IPs.
+ */
+export function autoBlockIP(rawIp, reason = 'rate limit / scanner trap') {
+  const ip = rawIp?.startsWith('::ffff:') ? rawIp.slice(7).trim() : rawIp?.trim();
+  if (!ip || ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return;
+
+  const currentParams = getCachedParams();
+  const whitelist = currentParams.admin_whitelist_ips || [];
+  if (isBlocked(ip, whitelist)) return; // never block whitelisted admin IPs
+
+  const blocklist = currentParams.blocked_ip_ranges || [];
+  if (_recentlyQueuedIPs.has(ip) || isBlocked(ip, blocklist)) return;
+
+  _recentlyQueuedIPs.add(ip);
+
+  // Immediately enforce in memory without waiting for the 30s cache TTL
+  currentParams.blocked_ip_ranges = [...blocklist, ip];
+  _cachedParams = currentParams;
+  _cacheExpiry = Date.now() + 30_000;
+
+  // Serialize disk writes so concurrent probes cannot corrupt params.json
+  _writeQueue = _writeQueue
+    .then(() => {
+      const diskParams = JSON.parse(fs.readFileSync(paramsPath, 'utf8'));
+      const diskList = Array.isArray(diskParams.blocked_ip_ranges) ? diskParams.blocked_ip_ranges : [];
+      if (!isBlocked(ip, diskList)) {
+        diskList.push(ip);
+        diskParams.blocked_ip_ranges = diskList;
+        fs.writeFileSync(paramsPath, JSON.stringify(diskParams, null, 2) + '\n', 'utf8');
+        _cachedParams = diskParams;
+        _cacheExpiry = Date.now() + 30_000;
+        console.warn(`[BLOCKLIST] 🔒 Auto-blocked IP ${ip} (${reason}) -> saved to params.json`);
+      }
+    })
+    .catch((err) => {
+      _recentlyQueuedIPs.delete(ip);
+      console.error(`[BLOCKLIST] Failed to persist auto-block for ${ip}:`, err.message);
+    });
+}
+
 // ─── Middleware ───────────────────────────────────────────────────────────────
 
 export const ipBlocklistMiddleware = (req, res, next) => {

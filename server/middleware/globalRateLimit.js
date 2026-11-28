@@ -2,6 +2,7 @@ import rateLimit from 'express-rate-limit';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { autoBlockIP } from './ipBlocklist.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const paramsPath = path.join(__dirname, '../configs/params.json');
@@ -33,6 +34,10 @@ function getParams() {
 const params = getParams();
 const rl = params.rate_limit || {};
 
+const globalLimitHits = new Map(); // ip -> { count, resetAt }
+const GLOBAL_STRIKE_WINDOW_MS = 5 * 60 * 1000;
+const GLOBAL_STRIKE_THRESHOLD = 3;
+
 export const globalRateLimiter = rateLimit({
   windowMs: rl.windowMs ?? 60 * 1000,   // 1-minute window
   max: rl.max ?? 120,                    // 120 requests per window per IP
@@ -46,6 +51,20 @@ export const globalRateLimiter = rateLimit({
   handler: (req, res) => {
     const ip = req.clientIP || req.ip;
     console.warn(`[RATE-LIMIT] Global limit hit | IP: ${ip} | ${req.method} ${req.path}`);
+
+    // Auto-block IPs that repeatedly hit the global rate limit (3+ times in 5 mins)
+    const now = Date.now();
+    const record = globalLimitHits.get(ip);
+    if (!record || now > record.resetAt) {
+      globalLimitHits.set(ip, { count: 1, resetAt: now + GLOBAL_STRIKE_WINDOW_MS });
+    } else {
+      record.count += 1;
+      if (record.count >= GLOBAL_STRIKE_THRESHOLD) {
+        globalLimitHits.delete(ip);
+        autoBlockIP(ip, `repeated global rate-limit hits (${req.method} ${req.path})`);
+      }
+    }
+
     res.status(429).json({
       success: false,
       message: 'Too many requests. Please slow down.',
@@ -72,6 +91,7 @@ export const scannerTrapLimiter = rateLimit({
   handler: (req, res) => {
     const ip = req.clientIP || req.ip;
     console.warn(`[RATE-LIMIT] Scanner trap triggered | IP: ${ip} | ${req.method} ${req.path}`);
+    autoBlockIP(ip, `scanner trap: ${req.method} ${req.path}`);
     res.status(429).json({
       success: false,
       message: 'Too many requests.',
