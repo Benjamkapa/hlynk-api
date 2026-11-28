@@ -86,11 +86,15 @@ const extendDays = async () => {
       const [subs] = await db.query('SELECT * FROM subscription WHERE tenantId = ? LIMIT 1', [tenantId]);
 
       const now = new Date();
-      let currentPlan = specifiedPlan || 'MAX';
+      let currentPlan = specifiedPlan || null;
       let baseDate = now;
+      let isTrial = false;
 
       if (subs.length > 0) {
         const sub = subs[0];
+        // Preserve whether the user is on a trial plan
+        isTrial = !!sub.isTrial || sub.planName === 'TRIAL';
+        // Keep existing plan unless admin explicitly overrides with [PLAN] arg
         currentPlan = specifiedPlan || sub.planName || 'MAX';
 
         // Check if existing endDate is valid and in the future
@@ -112,27 +116,36 @@ const extendDays = async () => {
 
       const newStatus = newEndDate > now ? 0 : 1; // 0 = ACTIVE, 1 = EXPIRED
 
+      // Fall back to MAX only if creating a brand-new subscription with no hint
+      if (!currentPlan) currentPlan = 'MAX';
+
       if (subs.length > 0) {
         await db.query(`
           UPDATE subscription 
-          SET planName = ?, endDate = ?, status = ?, updatedAt = NOW() 
+          SET planName = ?, endDate = ?, status = ?, isTrial = ?, updatedAt = NOW() 
           WHERE tenantId = ?
-        `, [currentPlan, newEndDate, newStatus, tenantId]);
+        `, [currentPlan, newEndDate, newStatus, isTrial ? 1 : 0, tenantId]);
       } else {
         await db.query(`
-          INSERT INTO subscription (id, tenantId, planName, status, endDate, createdAt, updatedAt)
-          VALUES (?, ?, ?, ?, ?, NOW(), NOW())
+          INSERT INTO subscription (id, tenantId, planName, status, endDate, isTrial, createdAt, updatedAt)
+          VALUES (?, ?, ?, ?, ?, 0, NOW(), NOW())
         `, [ulid(), tenantId, currentPlan, newStatus, newEndDate]);
       }
 
-      // Clear trial status on tenant if extended actively
-      if (newStatus === 0) {
+      // Only clear isTrial on tenant when user is NOT on a trial plan
+      if (newStatus === 0 && !isTrial) {
         await db.query(`UPDATE tenant SET isTrial = 0, updatedAt = NOW() WHERE id = ?`, [tenantId]);
+      } else if (newStatus === 0 && isTrial) {
+        // Keep isTrial = 1 on tenant so the app knows they're still in trial
+        await db.query(`UPDATE tenant SET isTrial = 1, updatedAt = NOW() WHERE id = ?`, [tenantId]);
       }
 
       const actionText = daysToAdd >= 0 ? 'extended' : 'reduced';
       const statusText = newStatus === 0 ? 'ACTIVE' : 'EXPIRED';
-      const displayPlan = currentPlan === 'MAX' ? 'Business Pro' : currentPlan === 'PLUS' ? 'Growth' : 'Starter';
+      const displayPlan =
+        currentPlan === 'MAX' ? 'Business Pro' :
+        currentPlan === 'PLUS' ? 'Growth' :
+        currentPlan === 'TRIAL' ? 'Trial' : 'Starter';
 
       console.log(`✅ Success! Subscription for "${target}" ${actionText} by ${Math.abs(daysToAdd)} days.`);
       console.log(`📦 Plan:       ${displayPlan} (${currentPlan})`);

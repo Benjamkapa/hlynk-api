@@ -33,6 +33,7 @@
     "sub:bulk": "node scripts/bulk_tool.js",
     "-- TRIALS --": "echo '--- Trials ---'",
     "trial:activate": "node scripts/activate_trial.js",
+    "trial:extend": "node scripts/extend_trial.js",
     "trial:full": "node scripts/activate_trial_all.js",
     "-- USERS --": "echo '--- Users ---'",
     "user:token": "node scripts/generate_token.js",
