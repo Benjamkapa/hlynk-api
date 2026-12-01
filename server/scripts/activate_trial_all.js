@@ -88,8 +88,9 @@ async function activateFullExperience() {
       console.log(`✅ Success! ${businessName} now has full access until ${trialEndDate.toLocaleString()}`);
 
       // 5. Send in-app + push notification
-      const notifTitle = `Full Pro access is unlocked for ${businessName} ✨`;
-      const notifMessage = `We've reopened and unlocked full Pro access on your account. Jump back in to explore online bookings, automated M-Pesa payments, and real-time profit tracking!`;
+      const firstName = userName ? String(userName).trim().split(/\s+/)[0] : 'there';
+      const notifTitle = `🎁 A December gift for ${businessName} — Full Pro is on us!`;
+      const notifMessage = `Hey ${firstName}! Happy December 🎄 We just unlocked full Pro access for ${businessName} for free. Sell, take bookings & pocket every shilling this festive rush while it lasts!`;
       const notifSent = await createNotification({
         tenantId,
         title: notifTitle,
@@ -103,14 +104,17 @@ async function activateFullExperience() {
 
       // 6. Send email notification
       const emailMessage =
-        `We noticed you haven't experienced everything hlynk can do for ${businessName} yet — so we've just reopened and unlocked full Pro access on your account.\n\n` +
-        `Everything is live and waiting for you right now:\n` +
-        `• Let clients book you online 24/7 — no more back-and-forth DMs.\n` +
-        `• Automate M-Pesa payments and keep every shilling accounted for.\n` +
-        `• Track daily sales, expenses, and real profit in seconds.\n` +
-        `• Manage your team and services from one clean dashboard.\n\n` +
-        `Jump back in while full access is still open on your account and see how effortless running your business can feel.\n\n` +
-        `Want a quick 5-minute hand getting your services and booking link live? Just reply to this email or call / WhatsApp 0790 590 653 or 0750 954 980 and we'll set it up with you.`;
+        `Happy 1st of December! 🎄🎁\n\n` +
+        `December is officially here — and we wanted to kick off your festive season with a little gift from our family to yours.\n\n` +
+        `We've just unlocked full Pro access on ${businessName} completely FREE, so you can sell, book clients, and cash in on the holiday rush without spending a cent on a subscription.\n\n` +
+        `Here's what's wide open for you right now:\n` +
+        `✨ Sell & get booked 24/7 — let customers buy and book ${businessName} online without endless DMs.\n` +
+        `💸 Instant M-Pesa automation — fast payments, zero manual chasing.\n` +
+        `📈 Real-time profit & stock tracking — know what's selling fast and what you're making every single day.\n` +
+        `👥 Team & customer tools — keep everything running smoothly even on your busiest days.\n\n` +
+        `Jump in today and squeeze every drop out of this free access while it lasts — ${businessName} deserves a massive December!\n\n` +
+        `Want a quick 5-minute hand getting your items or booking link live? Just reply here or call / WhatsApp us on 0790 590 653 or 0750 954 980 — we'd love to help you set up.\n\n` +
+        `Wishing you, ${firstName}, and everyone at ${businessName} an unforgettable, joyful, and super profitable December! 🎉🥂`;
 
       try {
         const emailRes = await sendBroadcastEmail({
