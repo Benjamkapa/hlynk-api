@@ -10,6 +10,7 @@ import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { ipBlocklistMiddleware } from "./middleware/ipBlocklist.js";
 import { globalRateLimiter, scannerTrapLimiter } from "./middleware/globalRateLimit.js";
+import { notifyAdminsOfError } from "./utils/alertMonitor.js";
 
 // Enhanced Logger with Timestamps
 const formatLog = (msg, ...args) => {
@@ -142,9 +143,22 @@ import { sessionActivityMiddleware } from "./utils/sessionLogger.js";
 // Real-Time Session & Activity Tracking Middleware
 app.use(sessionActivityMiddleware);
 
-// Set COOP header for Google Auth popups
+// Set COOP header for Google Auth popups + alert admins on any 5xx response
 app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  res.on('finish', () => {
+    if (res.statusCode >= 500 && !req._alertSent) {
+      notifyAdminsOfError({
+        source: 'HTTP 5xx Response',
+        method: req.method,
+        path: req.originalUrl || req.path,
+        statusCode: res.statusCode,
+        message: `Endpoint returned HTTP ${res.statusCode}`,
+        ip: req.clientIP || req.ip,
+        userEmail: req.user?.email || '',
+      });
+    }
+  });
   next();
 });
 
@@ -197,6 +211,34 @@ app.get("/", (req, res) => {
   });
 });
 
+// Lightweight health check for external uptime monitors (UptimeRobot / Better Stack)
+app.get("/api/health", async (req, res) => {
+  try {
+    const start = Date.now();
+    await db.query("SELECT 1");
+    return res.status(200).json({
+      success: true,
+      status: "ok",
+      dbLatencyMs: Date.now() - start,
+      uptime: Math.round(process.uptime()),
+    });
+  } catch (err) {
+    notifyAdminsOfError({
+      source: 'Health Check Failed',
+      method: 'GET',
+      path: '/api/health',
+      statusCode: 503,
+      message: err.message,
+      stack: err.stack,
+    });
+    return res.status(503).json({
+      success: false,
+      status: "degraded",
+      message: "Database unreachable",
+    });
+  }
+});
+
 // 404 Route — scanner trap applies here to throttle bots probing unknown paths
 app.use(scannerTrapLimiter, (req, res) => {
   res.status(404).json({
@@ -230,8 +272,22 @@ app.use((err, req, res, next) => {
   }
 
   console.error(err);
+  const status = err.status || 500;
+  if (status >= 500) {
+    req._alertSent = true;
+    notifyAdminsOfError({
+      source: 'Unhandled Route Error',
+      method: req.method,
+      path: req.originalUrl || req.path,
+      statusCode: status,
+      message: err.message || 'Internal Server Error',
+      stack: err.stack,
+      ip: req.clientIP || req.ip,
+      userEmail: req.user?.email || '',
+    });
+  }
   if (!res.headersSent) {
-    res.status(err.status || 500).json({
+    res.status(status).json({
       success: false,
       message: err.message || "Internal Server Error",
     });
@@ -636,6 +692,12 @@ const startServer = async () => {
         startBackupDaemon();
       } catch (daemonErr) {
         console.error('⚠️ [Daemon Startup Error]:', daemonErr.message);
+        notifyAdminsOfError({
+          source: 'Daemon Startup Error',
+          statusCode: 500,
+          message: daemonErr.message,
+          stack: daemonErr.stack,
+        });
       }
     });
   } catch (err) {
@@ -649,11 +711,23 @@ const startServer = async () => {
 // Global Error Listeners for silent crashes
 process.on('unhandledRejection', (reason, promise) => {
   console.error('🔴 Unhandled Rejection at:', promise, 'reason:', reason);
+  notifyAdminsOfError({
+    source: 'Unhandled Promise Rejection',
+    statusCode: 500,
+    message: reason instanceof Error ? reason.message : String(reason),
+    stack: reason instanceof Error ? reason.stack : '',
+  });
 });
 
 process.on('uncaughtException', (err) => {
   console.error('🔴 Uncaught Exception:', err);
-  process.exit(1);
+  notifyAdminsOfError({
+    source: 'Uncaught Exception (Process Exiting)',
+    statusCode: 500,
+    message: err?.message || String(err),
+    stack: err?.stack || '',
+  });
+  setTimeout(() => process.exit(1), 1500);
 });
 
 startServer();
