@@ -421,7 +421,7 @@ export const sendBroadcastEmail = async ({ email, name, businessName, title = ''
   } else if (typeof greeting === 'string') {
     resolvedGreeting = interpolateTokens(greeting, tokens);
   } else if (greeting === undefined) {
-    resolvedGreeting = firstName ? `Hi ${firstName},` : 'Hello Partner,';
+    resolvedGreeting = firstName ? `Hey ${firstName},` : 'Hello Partner,';
   }
 
   const badgeTone = type === 'warning' ? 'warning' : 'success';
