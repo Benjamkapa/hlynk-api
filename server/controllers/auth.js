@@ -258,13 +258,18 @@ export const googleAuth = async (req, res) => {
         if (registration.referralCode) {
           const cleanCode = registration.referralCode.trim().toUpperCase();
           const [refRows] = await connection.query(
-            `SELECT u.id as ownerId FROM tenant t JOIN user u ON u.tenantId = t.id WHERE t.referralCode = ? ORDER BY u.createdAt ASC LIMIT 1`, 
+            `SELECT u.id as ownerId, u.email as ownerEmail, u.phone as ownerPhone FROM tenant t JOIN user u ON u.tenantId = t.id WHERE t.referralCode = ? ORDER BY u.createdAt ASC LIMIT 1`, 
             [cleanCode]
           );
           if (refRows.length > 0) {
-            referredById = refRows[0].ownerId;
-            trialDays = 14; 
-            referralApplied = true;
+            const ref = refRows[0];
+            const sameEmail = ref.ownerEmail && ref.ownerEmail.toLowerCase() === email.toLowerCase();
+            const samePhone = ref.ownerPhone && ref.ownerPhone === phoneCheck.normalized;
+            if (!sameEmail && !samePhone) {
+              referredById = ref.ownerId;
+              trialDays = 14;
+              referralApplied = true;
+            }
           }
         }
 

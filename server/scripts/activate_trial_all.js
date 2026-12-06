@@ -104,7 +104,7 @@ async function activateFullExperience() {
 
       // 6. Send email notification
       const emailMessage =
-        `Happy 1st of December! 🎄🎁\n\n` +
+        `Happy December! 🎄🎁\n\n` +
         `December is officially here — and we wanted to kick off your festive season with a little gift from our family to yours.\n\n` +
         `We've just unlocked full Pro access on ${businessName} completely FREE, so you can sell, book clients, and cash in on the holiday rush without spending a cent on a subscription.\n\n` +
         `Here's what's wide open for you right now:\n` +

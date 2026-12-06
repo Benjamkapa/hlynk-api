@@ -16,9 +16,14 @@ export const PLAN_PRICES = {
 // };
 
 export const REFERRAL_BONUSES = {
-  LITE: 1000,
   PLUS: 1000,
   MAX: 2000
+};
+
+// One-time retention bonus paid when a referred business completes its 2nd renewal
+export const SECOND_RENEWAL_BONUSES = {
+  PLUS: 1225,
+  MAX: 2100
 };
 
 export const getMySubscription = async (req, res) => {
@@ -287,31 +292,48 @@ export const handlePaymentCallback = async (reference, transactionId, success, m
         });
 
         if (referredById && REFERRAL_BONUSES[payment.plan]) {
-          const bonusAmount = REFERRAL_BONUSES[payment.plan];
+          const baseCommission = REFERRAL_BONUSES[payment.plan];
 
-          // Check if this is a renewal (already has an endDate)
-          const isRenewal = sub.endDate && new Date(sub.endDate) > new Date(sub.createdAt);
+          // Anti-fraud: block self-referrals (same tenant, email, or normalized phone)
+          const [refOwners] = await connection.query(
+            `SELECT id, tenantId, email, phone FROM user WHERE id = ? OR tenantId = ? LIMIT 1`,
+            [referredById, referredById]
+          );
+          const [subOwners] = await connection.query(
+            `SELECT id, tenantId, email, phone FROM user WHERE tenantId = ? ORDER BY createdAt ASC LIMIT 1`,
+            [payment.tenantId]
+          );
 
-          let shouldPayBonus = true;
-          if (isRenewal) {
-            // Season Rule: If renewal, check if they referred at least 1 new vendor in the last 180 days
-            const [newRefs] = await connection.query(
-              `SELECT COUNT(*) as cnt FROM tenant WHERE (referredById = ? OR referredById IN (SELECT id FROM user WHERE tenantId = ?) OR referredById IN (SELECT tenantId FROM user WHERE id = ?)) AND createdAt > DATE_SUB(NOW(), INTERVAL 180 DAY)`,
-              [referredById, referredById, referredById]
+          const refOwner = refOwners[0];
+          const subOwner = subOwners[0];
+          const isSelfReferral =
+            !refOwner ||
+            refOwner.tenantId === payment.tenantId ||
+            (subOwner && refOwner.email && subOwner.email && refOwner.email.toLowerCase() === subOwner.email.toLowerCase()) ||
+            (subOwner && refOwner.phone && subOwner.phone && refOwner.phone === subOwner.phone);
+
+          if (isSelfReferral) {
+            console.warn(`[REFERRAL] Skipped self-referral payout for tenant ${payment.tenantId}`);
+          } else {
+            // Count prior settled referral payouts for this tenant to detect the 2nd renewal
+            const [priorRows] = await connection.query(
+              `SELECT COUNT(*) as cnt FROM payout WHERE tenantId = ? AND type = 'REFERRAL'`,
+              [payment.tenantId]
             );
-            if (newRefs[0].cnt === 0) {
-              shouldPayBonus = false;
-              console.log(`[REFERRAL] Bonus skipped for ${referredById} (Renewal without new referrals)`);
-            }
-          }
+            const priorCount = Number(priorRows[0]?.cnt || 0);
+            const isSecondRenewal = priorCount === 1;
+            const retentionBonus = isSecondRenewal ? (SECOND_RENEWAL_BONUSES[payment.plan] || 0) : 0;
+            const totalPayout = baseCommission + retentionBonus;
 
-          if (shouldPayBonus) {
             const payoutId = ulid();
             const [subTenants] = await connection.query(
               `SELECT businessName FROM tenant WHERE id = ? LIMIT 1`,
               [payment.tenantId]
             );
             const subBusinessName = subTenants[0]?.businessName || 'New Shop';
+            const payoutNote = isSecondRenewal
+              ? `Referral commission + 2nd renewal bonus for ${displayPlanName} (${subBusinessName})`
+              : `Referral commission for ${displayPlanName} (${subBusinessName})`;
 
             await connection.query(`
               INSERT INTO payout (id, tenantId, amount, status, type, refereeId, sourceId, message, createdAt)
@@ -319,12 +341,12 @@ export const handlePaymentCallback = async (reference, transactionId, success, m
             `, [
               payoutId,
               payment.tenantId,
-              bonusAmount,
+              totalPayout,
               referredById,
               payment.id,
-              `Referral bonus for ${displayPlanName} (${subBusinessName})`
+              payoutNote
             ]);
-            console.log(`[REFERRAL] Payout ${payoutId} logged for ${referredById} (Amount: ${bonusAmount})`);
+            console.log(`[REFERRAL] Payout ${payoutId} logged for ${referredById} (Amount: ${totalPayout}, 2ndRenewalBonus: ${retentionBonus})`);
           }
         }
       }

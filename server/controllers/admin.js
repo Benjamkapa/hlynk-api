@@ -1337,10 +1337,13 @@ export const updateTenant = async (req, res) => {
       } else {
         const cleanCode = appliedReferralCode.trim().toUpperCase();
         const [refRows] = await db.query(
-          `SELECT u.id as ownerId FROM tenant t JOIN user u ON u.tenantId = t.id WHERE t.referralCode = ? ORDER BY u.createdAt ASC LIMIT 1`,
+          `SELECT u.id as ownerId, t.id as ownerTenantId FROM tenant t JOIN user u ON u.tenantId = t.id WHERE t.referralCode = ? ORDER BY u.createdAt ASC LIMIT 1`,
           [cleanCode]
         );
         if (refRows.length > 0) {
+          if (refRows[0].ownerTenantId === id) {
+            return res.status(400).json({ success: false, message: 'A business cannot refer itself.' });
+          }
           referredByIdUpdate = `, referredById = ?`;
           queryParams.push(refRows[0].ownerId);
         } else {
