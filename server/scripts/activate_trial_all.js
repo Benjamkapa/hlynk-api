@@ -66,7 +66,7 @@ async function activateFullExperience() {
       if (subRows.length > 0) {
         await db.query(`
           UPDATE subscription 
-          SET planName = 'MAX', status = 2, trialEndDate = ?, updatedAt = NOW() 
+          SET planName = 'MAX', status = 2, trialEndDate = ?, endDate = NULL, updatedAt = NOW() 
           WHERE tenantId = ?
         `, [trialEndDate, tenantId]);
       } else {
