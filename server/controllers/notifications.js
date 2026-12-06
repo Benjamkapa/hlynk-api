@@ -282,6 +282,115 @@ export const createAdminNotification = async ({ title, message, type = 'system',
 };
 
 /**
+ * Shared helper to dispatch a broadcast (in-app + push + optional email) to a list of tenants & users.
+ */
+export const dispatchBroadcastTargets = async ({ targetTenants, emailTargets, title = '', greeting = undefined, message, type = 'info', sendEmail = true, backgroundThreshold = 30 }) => {
+    const customTitle = title && String(title).trim() ? String(title).trim() : '';
+    const notificationTitle = customTitle || 'hlynk Update';
+
+    const seenEmails = new Set();
+    const uniqueEmailTargets = (emailTargets || []).filter((u) => {
+        const normalized = String(u.email || '').trim().toLowerCase();
+        if (!normalized || !normalized.includes('@') || seenEmails.has(normalized)) return false;
+        seenEmails.add(normalized);
+        return true;
+    });
+
+    const inAppMessage = String(message || '').replace(/\{business\}/gi, 'your business');
+    await Promise.allSettled(targetTenants.map(tenantId =>
+        createNotification({ tenantId, title: notificationTitle, message: inAppMessage, type })
+    ));
+
+    const runEmailBlast = async () => {
+        const results = await Promise.allSettled(
+            uniqueEmailTargets.map((u) =>
+                sendBroadcastEmail({
+                    email: String(u.email).trim(),
+                    name: u.name,
+                    businessName: u.businessName,
+                    title: customTitle,
+                    greeting,
+                    message,
+                    type
+                })
+            )
+        );
+        let sent = 0;
+        let failed = 0;
+        let lastError = null;
+        for (const r of results) {
+            if (r.status === 'fulfilled' && r.value?.success) {
+                sent++;
+            } else {
+                failed++;
+                lastError = r.status === 'rejected'
+                    ? r.reason?.message
+                    : (r.value?.error || r.value?.reason || 'Send failed');
+            }
+        }
+        console.log(`📣 [Broadcast] Email blast finished: ${sent}/${uniqueEmailTargets.length} sent, ${failed} failed${lastError ? ` (last error: ${lastError})` : ''}`);
+        return { sent, failed, lastError };
+    };
+
+    if (sendEmail && backgroundThreshold > 0 && uniqueEmailTargets.length > backgroundThreshold) {
+        runEmailBlast().catch((err) => console.error('Background broadcast blast error:', err));
+        return {
+            tenantsCount: targetTenants.length,
+            emailsQueued: uniqueEmailTargets.length,
+            emailsSent: 0,
+            emailsFailed: 0,
+            lastError: null,
+            backgrounded: true,
+        };
+    }
+
+    let emailsSent = 0;
+    let emailsFailed = 0;
+    let lastError = null;
+    if (sendEmail && uniqueEmailTargets.length > 0) {
+        const resBlast = await runEmailBlast();
+        emailsSent = resBlast.sent;
+        emailsFailed = resBlast.failed;
+        lastError = resBlast.lastError;
+    }
+
+    return {
+        tenantsCount: targetTenants.length,
+        emailsQueued: uniqueEmailTargets.length,
+        emailsSent,
+        emailsFailed,
+        lastError,
+        backgrounded: false,
+    };
+};
+
+/**
+ * Send a platform-wide broadcast to all tenants and active provider emails (used by automated campaigns).
+ */
+export const sendBroadcastToAll = async ({ title, greeting = undefined, message, type = 'info', sendEmail = true }) => {
+    const [tenants] = await db.query('SELECT id FROM tenant');
+    const targetTenants = tenants.map(t => t.id);
+
+    const [providers] = await db.query(`
+        SELECT u.email, u.name, t.businessName
+        FROM user u
+        JOIN tenant t ON u.tenantId = t.id
+        WHERE u.role = 'PROVIDER' AND u.isActive = 1 AND u.email IS NOT NULL AND u.email != ''
+    `);
+
+    return dispatchBroadcastTargets({
+        targetTenants,
+        emailTargets: providers,
+        title,
+        greeting,
+        message,
+        type,
+        sendEmail,
+        backgroundThreshold: 0, // await completion in background daemon
+    });
+};
+
+/**
  * Super Admin Broadcast Controller
  */
 export const broadcastNotification = async (req, res) => {
@@ -298,7 +407,6 @@ export const broadcastNotification = async (req, res) => {
         }
 
         const customTitle = title && String(title).trim() ? String(title).trim() : '';
-        const notificationTitle = customTitle || 'hlynk Update';
 
         let targetTenants = [];
         let emailTargets = [];
@@ -315,7 +423,6 @@ export const broadcastNotification = async (req, res) => {
             `);
             emailTargets = providers;
         } else if (target === 'specific') {
-            // Support both array and comma-separated string
             const emailList = Array.isArray(emails) 
                 ? emails 
                 : emails.split(',').map(e => e.trim()).filter(e => e.includes('@'));
@@ -339,84 +446,35 @@ export const broadcastNotification = async (req, res) => {
             return res.status(404).json({ success: false, message: 'No matching users found' });
         }
 
-        // Deduplicate email targets by normalized email address
-        const seenEmails = new Set();
-        const uniqueEmailTargets = emailTargets.filter((u) => {
-            const normalized = String(u.email || '').trim().toLowerCase();
-            if (!normalized || !normalized.includes('@') || seenEmails.has(normalized)) return false;
-            seenEmails.add(normalized);
-            return true;
+        const result = await dispatchBroadcastTargets({
+            targetTenants,
+            emailTargets,
+            title: customTitle,
+            message,
+            type,
+            sendEmail,
+            backgroundThreshold: 30,
         });
 
-        // Send in-app/push notifications (isolated per tenant so one failure doesn't block others)
-        await Promise.allSettled(targetTenants.map(tenantId => 
-            createNotification({ tenantId, title: notificationTitle, message, type })
-        ));
-
-        // Dispatch all emails in parallel through Nodemailer's pooled SMTP transporter (5 concurrent connections, 15/sec)
-        const dispatchBroadcastEmails = async (targets) => {
-            const results = await Promise.allSettled(
-                targets.map((u) =>
-                    sendBroadcastEmail({
-                        email: String(u.email).trim(),
-                        name: u.name,
-                        businessName: u.businessName,
-                        title: customTitle,
-                        message,
-                        type
-                    })
-                )
-            );
-            let sent = 0;
-            let failed = 0;
-            let lastError = null;
-            for (const r of results) {
-                if (r.status === 'fulfilled' && r.value?.success) {
-                    sent++;
-                } else {
-                    failed++;
-                    lastError = r.status === 'rejected'
-                        ? r.reason?.message
-                        : (r.value?.error || r.value?.reason || 'Send failed');
-                }
-            }
-            console.log(`📣 [Broadcast] Email blast finished: ${sent}/${targets.length} sent, ${failed} failed${lastError ? ` (last error: ${lastError})` : ''}`);
-            return { sent, failed, lastError };
-        };
-
-        // For >30 recipients (e.g. 100+ blasts), run in background so the HTTP request never hits the 60s timeout
-        if (sendEmail && uniqueEmailTargets.length > 30) {
-            dispatchBroadcastEmails(uniqueEmailTargets).catch((err) =>
-                console.error('Background broadcast blast error:', err)
-            );
+        if (result.backgrounded) {
             return res.status(200).json({
                 success: true,
-                message: `Sent to ${targetTenants.length} vendors; blasting ${uniqueEmailTargets.length} emails in background`,
-                count: targetTenants.length,
-                emailsQueued: uniqueEmailTargets.length,
+                message: `Sent to ${result.tenantsCount} vendors; blasting ${result.emailsQueued} emails in background`,
+                count: result.tenantsCount,
+                emailsQueued: result.emailsQueued,
                 emailsSent: 0,
                 emailsFailed: 0
             });
         }
 
-        let emailsSent = 0;
-        let emailsFailed = 0;
-        let lastError = null;
-        if (sendEmail && uniqueEmailTargets.length > 0) {
-            const resBlast = await dispatchBroadcastEmails(uniqueEmailTargets);
-            emailsSent = resBlast.sent;
-            emailsFailed = resBlast.failed;
-            lastError = resBlast.lastError;
-        }
-
         res.status(200).json({ 
             success: true, 
-            message: emailsFailed > 0
-                ? `Sent to ${targetTenants.length} vendors (${emailsSent}/${uniqueEmailTargets.length} emails delivered, ${emailsFailed} failed${lastError ? `: ${lastError}` : ''})`
-                : `Successfully sent to ${targetTenants.length} vendors (${emailsSent}/${uniqueEmailTargets.length} emails delivered)`,
-            count: targetTenants.length,
-            emailsSent,
-            emailsFailed
+            message: result.emailsFailed > 0
+                ? `Sent to ${result.tenantsCount} vendors (${result.emailsSent}/${result.emailsQueued} emails delivered, ${result.emailsFailed} failed${result.lastError ? `: ${result.lastError}` : ''})`
+                : `Successfully sent to ${result.tenantsCount} vendors (${result.emailsSent}/${result.emailsQueued} emails delivered)`,
+            count: result.tenantsCount,
+            emailsSent: result.emailsSent,
+            emailsFailed: result.emailsFailed
         });
     } catch (error) {
         console.error('Broadcast Error:', error);

@@ -273,7 +273,7 @@ export const sendEmail = async ({ to, subject, html, text }) => {
  * 1. Welcome Email for Newly Signed In / Registered Users
  */
 export const sendWelcomeEmail = async ({ email, name, businessName }) => {
-  const greeting = name ? `Hi ${esc(name)},` : 'Hello,';
+  const greeting = name ? `Hey ${esc(name)},` : 'Hello,';
   const bizTitle = businessName ? ` for <strong>${esc(businessName)}</strong>` : '';
 
   const bodyHtml = `
@@ -307,7 +307,7 @@ export const sendWelcomeEmail = async ({ email, name, businessName }) => {
  * 2. Subscription Expiry Reminder (e.g. 3 Days Remaining)
  */
 export const sendSubscriptionReminderEmail = async ({ email, name, businessName, daysRemaining = 3, planName = 'Business Pro', expiryDate }) => {
-  const greeting = name ? `Hi ${esc(name)},` : 'Hello,';
+  const greeting = name ? `Hey ${esc(name)},` : 'Hello,';
   const dateStr = expiryDate ? new Date(expiryDate).toLocaleDateString('en-KE', { dateStyle: 'medium' }) : 'soon';
 
   const bodyHtml = `
@@ -342,7 +342,7 @@ export const sendSubscriptionReminderEmail = async ({ email, name, businessName,
  * 3. Subscription Expired & 3-Day Post-Expiry Grace Reminder
  */
 export const sendSubscriptionExpiredEmail = async ({ email, name, businessName, daysExpired = 0, planName = 'Business Pro' }) => {
-  const greeting = name ? `Hi ${esc(name)},` : 'Hello,';
+  const greeting = name ? `Hey ${esc(name)},` : 'Hello,';
   const isGracePeriod = daysExpired > 0;
 
   const badgeTone = isGracePeriod ? 'urgent' : 'warning';
@@ -377,22 +377,62 @@ export const sendSubscriptionExpiredEmail = async ({ email, name, businessName, 
   });
 };
 
+const toFirstName = (name = '') => {
+  const first = String(name || '').trim().split(/\s+/)[0];
+  if (!first) return '';
+  return first.charAt(0).toUpperCase() + first.slice(1);
+};
+
+const interpolateTokens = (text = '', { firstName = '', businessName = '' } = {}) =>
+  String(text || '')
+    .replace(/\{name\}/gi, firstName || 'Partner')
+    .replace(/\{business\}/gi, businessName || 'your business');
+
+const formatBroadcastMessageHtml = (message = '', tokens = {}) => {
+  const resolved = interpolateTokens(message, tokens);
+  const blocks = resolved.split(/\n\n+/);
+  return blocks
+    .map((block) => {
+      const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+      const isBulletBlock = lines.length > 0 && lines.every((l) => l.startsWith('•') || l.startsWith('- '));
+      if (isBulletBlock) {
+        const itemsHtml = lines
+          .map((l) => {
+            const clean = l.replace(/^[•-]\s*/, '');
+            return `<tr><td style="padding:5px 0; font-family:${SANS}; font-size:14px; line-height:21px; color:${C.ink};">&#10024; ${esc(clean)}</td></tr>`;
+          })
+          .join('');
+        return box(`<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${itemsHtml}</table>`);
+      }
+      return `<p>${lines.map((l) => esc(l)).join('<br/>')}</p>`;
+    })
+    .join('');
+};
+
 /**
  * 4. Super Admin Broadcast & Promotional Messages
  */
-export const sendBroadcastEmail = async ({ email, name, businessName, title = '', message, type = 'info', actionUrl = 'https://hlynk.co.ke/dashboard', actionText = 'Open hlynk' }) => {
-  const greeting = name ? `Hi ${esc(name)},` : 'Hello Partner,';
-  const badgeTone = type === 'warning' ? 'warning' : 'success';
-  const cleanTitle = title && String(title).trim() ? String(title).trim() : '';
-  const emailSubject = cleanTitle || 'A quick note from hlynk';
+export const sendBroadcastEmail = async ({ email, name, businessName, title = '', greeting = undefined, message, type = 'info', actionUrl = 'https://hlynk.co.ke/dashboard', actionText = 'Open hlynk' }) => {
+  const firstName = toFirstName(name);
+  const tokens = { firstName, businessName };
+  let resolvedGreeting = '';
+  if (typeof greeting === 'function') {
+    resolvedGreeting = greeting(firstName, businessName);
+  } else if (typeof greeting === 'string') {
+    resolvedGreeting = interpolateTokens(greeting, tokens);
+  } else if (greeting === undefined) {
+    resolvedGreeting = firstName ? `Hi ${firstName},` : 'Hello Partner,';
+  }
 
-  // Escape first, then turn newlines into paragraphs or line breaks
-  const formattedMsg = esc(message).replace(/\n\n/g, '</p><p>').replace(/\n/g, '<br/>');
+  const badgeTone = type === 'warning' ? 'warning' : 'success';
+  const cleanTitle = title && String(title).trim() ? interpolateTokens(String(title).trim(), tokens) : '';
+  const emailSubject = cleanTitle || 'A quick note from hlynk';
+  const formattedMsgHtml = formatBroadcastMessageHtml(message, tokens);
 
   const bodyHtml = `
     ${badge(badgeTone, 'Announcement')}
-    <p>${greeting}</p>
-    <p>${formattedMsg}</p>
+    ${resolvedGreeting ? `<p style="font-size:16px; font-weight:700; color:${C.deep}; margin:0 0 14px 0;">${esc(resolvedGreeting)}</p>` : ''}
+    ${formattedMsgHtml}
   `;
 
   const html = renderEmailLayout({
@@ -414,7 +454,7 @@ export const sendBroadcastEmail = async ({ email, name, businessName, title = ''
  * 5. Account Removed / Deleted Farewell Email
  */
 export const sendAccountDeletedEmail = async ({ email, name, businessName, deletedBy = 'self' }) => {
-  const greeting = name ? `Hi ${esc(name)},` : 'Hello,';
+  const greeting = name ? `Hey ${esc(name)},` : 'Hello,';
   const bizText = businessName ? ` for <strong>${esc(businessName)}</strong>` : '';
   const reasonText =
     deletedBy === 'admin'
@@ -449,7 +489,7 @@ export const sendAccountDeletedEmail = async ({ email, name, businessName, delet
  * 6. Polite 3-Day Inactivity Reminder
  */
 export const sendInactivityReminderEmail = async ({ email, name, businessName, daysInactive = 3 }) => {
-  const greeting = name ? `Hi ${esc(name)},` : 'Hi there,';
+  const greeting = name ? `Hey ${esc(name)},` : 'Hey there,';
   const bizName = businessName ? esc(businessName) : 'your business';
 
   const bodyHtml = `
