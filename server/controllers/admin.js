@@ -2450,9 +2450,8 @@ export const getPayouts = async (req, res) => {
       LEFT JOIN tenant refT ON refU.tenantId = refT.id
       LEFT JOIN tenant refT2 ON COALESCE(p.refereeId, t.referredById) = refT2.id
       LEFT JOIN user refU2 ON refT2.id = refU2.tenantId AND refU2.role = 'PROVIDER'
-      WHERE p.status IN ('PENDING', 'FAILED')
       GROUP BY p.id
-      ORDER BY p.createdAt DESC
+      ORDER BY FIELD(p.status, 'PENDING', 'FAILED', 'PROCESSING', 'PAID'), p.createdAt DESC
     `);
 
     const payoutRecords = rawPayoutRecords.map((p) => {
@@ -2532,16 +2531,26 @@ export const getPayouts = async (req, res) => {
     }));
 
     // Summary stats
-    const totalPendingPayouts = payoutRecords.reduce((sum, p) => sum + Number(p.amount), 0);
+    const totalPendingPayouts = payoutRecords
+      .filter((p) => p.status === 'PENDING' || p.status === 'FAILED')
+      .reduce((sum, p) => sum + Number(p.amount), 0);
+    const totalSettledPayouts = payoutRecords
+      .filter((p) => p.status === 'PAID')
+      .reduce((sum, p) => sum + Number(p.amount), 0);
+    const pendingCount = payoutRecords.filter((p) => p.status === 'PENDING' || p.status === 'FAILED').length;
+    const settledCount = payoutRecords.filter((p) => p.status === 'PAID').length;
     const totalAccruedNet = pendingAccrued.reduce((sum, g) => sum + g.netSettlement, 0);
 
     return res.json({
       success: true,
       data: {
-        payouts: payoutRecords, // Actual records ready for B2C
-        accrued: pendingAccrued, // Accumulating for next week
+        payouts: payoutRecords,
+        accrued: pendingAccrued,
         summary: {
           totalDue: totalPendingPayouts,
+          totalSettled: totalSettledPayouts,
+          pendingCount,
+          settledCount,
           totalAccrued: totalAccruedNet,
           shareRate: PLATFORM_SHARE_RATE
         }
@@ -2663,6 +2672,44 @@ export const markPayoutPaid = async (req, res) => {
   } catch (err) {
     console.error('[ADMIN-PAYOUTS] Error:', err);
     return res.status(500).json({ success: false, message: err.message || 'Failed to process payout' });
+  }
+};
+
+export const updatePayoutStatus = async (req, res) => {
+  const { payoutId } = req.params;
+  const rawStatus = String(req.body?.status || '').toUpperCase();
+  const adminId = req.user?.userId || 'system';
+
+  if (!['PENDING', 'PAID', 'FAILED'].includes(rawStatus)) {
+    return res.status(400).json({ success: false, message: 'Status must be PENDING, PAID, or FAILED' });
+  }
+
+  try {
+    const [rows] = await db.query(`SELECT id, tenantId, amount, status FROM payout WHERE id = ? LIMIT 1`, [payoutId]);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Payout record not found' });
+    }
+
+    const payout = rows[0];
+    if (rawStatus === 'PAID') {
+      await db.query(`UPDATE payout SET status = 'PAID', processedAt = NOW(), updatedAt = NOW() WHERE id = ?`, [payoutId]);
+    } else {
+      await db.query(`UPDATE payout SET status = ?, processedAt = NULL, updatedAt = NOW() WHERE id = ?`, [rawStatus, payoutId]);
+    }
+
+    await db.query(
+      `INSERT INTO activitylog (id, tenantId, userId, action, logName, details, createdAt) VALUES (?, ?, ?, 'Payout Status Updated', 'Financials', ?, NOW())`,
+      [ulid(), payout.tenantId, adminId, `Changed payout ${payoutId} (KES ${Number(payout.amount).toLocaleString()}) from ${payout.status} to ${rawStatus}`]
+    ).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: rawStatus === 'PAID' ? 'Payout marked as settled' : `Payout marked as ${rawStatus.toLowerCase()}`,
+      data: { id: payoutId, status: rawStatus }
+    });
+  } catch (err) {
+    console.error('[UPDATE-PAYOUT-STATUS] Error:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Failed to update payout status' });
   }
 };
 

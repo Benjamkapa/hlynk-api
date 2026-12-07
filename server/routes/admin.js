@@ -35,6 +35,7 @@ import {
   registerTenant,
   getPayouts,
   markPayoutPaid,
+  updatePayoutStatus,
   updateTenantPayoutAccount,
   listNewPayouts,
   getVaultStats,
@@ -101,6 +102,7 @@ router.get('/transactions/:id', getTransactionDetails);
 
 router.get('/payouts', getPayouts);
 router.post('/payouts/:tenantId/mark-paid', markPayoutPaid);
+router.patch('/payouts/:payoutId/status', updatePayoutStatus);
 router.get('/payouts/records', listNewPayouts);
 router.get('/finance/vault', getVaultStats);
 router.post('/test-b2c', testB2C);
