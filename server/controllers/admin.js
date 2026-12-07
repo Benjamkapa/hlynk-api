@@ -1557,7 +1557,7 @@ export const sendSubscriptionStkPrompt = async (req, res) => {
       );
     }
 
-    const reference = `SUB-ADMSTK-${id.slice(-6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+    const reference = `SUB${id.slice(-4).toUpperCase()}${Date.now().toString().slice(-5)}`;
     const businessName = tenantRows[0]?.businessName || provRows[0]?.businessName || 'Business';
 
     const pushRes = await dispatchSubscriptionStkPush({

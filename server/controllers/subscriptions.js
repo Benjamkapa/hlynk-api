@@ -280,7 +280,7 @@ export const initiateRenewal = async (req, res) => {
     const planToRenew = requestedPlan && ['PLUS', 'MAX'].includes(requestedPlan) ? requestedPlan : currentPlan;
 
     const { months: normMonths, daysToReward, finalAmount } = calculateSubscriptionCycle(agreedMonthlyRate, months);
-    const reference = `SUB-REN-${tenantId.slice(-6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+    const reference = `SUB${tenantId.slice(-4).toUpperCase()}${Date.now().toString().slice(-5)}`;
 
     const pushRes = await dispatchSubscriptionStkPush({
       tenantId,
@@ -335,7 +335,7 @@ export const changePlan = async (req, res) => {
     }
 
     const { months: normMonths, daysToReward, finalAmount } = calculateSubscriptionCycle(agreedMonthlyRate, months);
-    const reference = `SUB-UPG-${tenantId.slice(-6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+    const reference = `SUB${tenantId.slice(-4).toUpperCase()}${Date.now().toString().slice(-5)}`;
 
     const pushRes = await dispatchSubscriptionStkPush({
       tenantId,
@@ -510,8 +510,9 @@ export const resolveStkPaymentVerification = async (payment) => {
     return { ...payment, status: 0, message, result };
   }
 
-  if (['1032', '1', '2001', '1037', '1019'].includes(code)) {
-    // 1032: Canceled, 1: Insufficient Balance, 2001: Wrong PIN, 1037: Timeout, 1019: Expired
+  // Handle all Safaricom terminal failure codes (1032 Cancel, 1037/1038 Timeout/No response, 1 Balance, 2001 Wrong PIN, 1019 Expired, etc.)
+  const isTerminalCode = /^\d+$/.test(code) && code !== '0';
+  if (isTerminalCode) {
     const status = code === '1032' ? 3 : 1;
     await db.query(`UPDATE payment SET status = ?, message = ?, updatedAt = NOW() WHERE id = ?`, [status, message, payment.id]);
     return { ...payment, status, message, result };
