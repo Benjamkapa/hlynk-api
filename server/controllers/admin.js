@@ -196,6 +196,19 @@ export const getSystemStats = async (req, res) => {
       photoUrl: u.photoUrl
     }));
 
+    // Subscription revenue & 75% / 25% attribution breakdown
+    const [subRevRes] = await db.query(`
+      SELECT
+        COALESCE(SUM(p.amount), 0) as totalPaid,
+        COALESCE(SUM(CASE WHEN t.referredById IS NOT NULL AND t.referredById != '' THEN ROUND(p.amount * 0.25) ELSE 0 END), 0) as totalReferrer25
+      FROM payment p
+      JOIN tenant t ON t.id = p.tenantId
+      WHERE p.transactionType = 'SUBSCRIPTION' AND p.status = 0
+    `);
+    const subscriptionRevenueTotal = Number(subRevRes[0]?.totalPaid || 0);
+    const subscriptionReferrer25Total = Number(subRevRes[0]?.totalReferrer25 || 0);
+    const subscriptionHlynk75Total = Math.max(0, subscriptionRevenueTotal - subscriptionReferrer25Total);
+
     return res.json({
       success: true,
       data: {
@@ -204,6 +217,9 @@ export const getSystemStats = async (req, res) => {
           payingProviders: Number(payingProviders[0].total),
           activeToday: Number(newProvidersToday[0].total || 0),
           revenueThisMonth: Number(ytdVolumeRes[0].total || 0),
+          subscriptionRevenueTotal,
+          subscriptionHlynk75Total,
+          subscriptionReferrer25Total,
           totalPendingPayouts: Number(pendingPayouts[0].total || 0),
           totalGrossFees: Number(ytdVolumeRes[0].total || 0) * 0.05,
           expiringSoon: Number(expiringSoonRes[0].total || 0),
@@ -451,7 +467,17 @@ export const getSubscriptions = async (req, res) => {
           ANY_VALUE(COALESCE(refU.phone, refU2.phone)) as referrerPhone,
           ANY_VALUE(COALESCE(refU.email, refU2.email)) as referrerEmail,
           ANY_VALUE(COALESCE(refT.businessName, refT2.businessName)) as referrerBusinessName,
-          ANY_VALUE(COALESCE(refT.referralCode, refT2.referralCode)) as referrerCode
+          ANY_VALUE(COALESCE(refT.referralCode, refT2.referralCode)) as referrerCode,
+          (
+            SELECT COALESCE(SUM(pay.amount), 0)
+            FROM payment pay
+            WHERE pay.tenantId = s.tenantId AND pay.transactionType = 'SUBSCRIPTION' AND pay.status = 0
+          ) as totalPaid,
+          (
+            SELECT MAX(pay.createdAt)
+            FROM payment pay
+            WHERE pay.tenantId = s.tenantId AND pay.transactionType = 'SUBSCRIPTION' AND pay.status = 0
+          ) as lastPaidAt
         FROM subscription s
         JOIN tenant t ON s.tenantId = t.id
         LEFT JOIN user u ON u.tenantId = t.id AND u.role = 'PROVIDER'
@@ -501,6 +527,9 @@ export const getSubscriptions = async (req, res) => {
         ? Math.ceil((new Date(relevantEnd).getTime() - nowMs) / (1000 * 60 * 60 * 24))
         : null;
 
+      const totalPaid = Number(i.totalPaid || 0);
+      const split = i.referredById ? calculateReferrerSplit(totalPaid) : { hlynkShare: totalPaid, referrerShare: 0 };
+
       return {
         id: i.id,
         tenantId: i.tenantId,
@@ -513,6 +542,10 @@ export const getSubscriptions = async (req, res) => {
         daysRemaining,
         customMonthlyPrice: i.customMonthlyPrice != null ? Number(i.customMonthlyPrice) : null,
         billingNote: i.billingNote || null,
+        totalPaid,
+        hlynk75Share: split.hlynkShare,
+        referrer25Cut: split.referrerShare,
+        lastPaidAt: i.lastPaidAt || null,
         referredById: i.referredById || null,
         referrer: i.referredById
           ? {

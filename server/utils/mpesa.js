@@ -214,8 +214,12 @@ export async function queryStkPush(checkoutRequestId) {
     const msg = data.errorMessage || data.ResultDesc || error.message || 'Failed to query STK Push status.';
     const code = String(data.errorCode || data.ResultCode || '');
 
-    // Daraja returns 500.001.1001 ("The transaction is being processed") while awaiting PIN entry
-    if (code === '500.001.1001' || msg.toLowerCase().includes('being processed')) {
+    // Daraja returns 500.001.1001 ("The transaction is being processed" / "still under processing") while awaiting PIN entry
+    if (
+      code === '500.001.1001' ||
+      msg.toLowerCase().includes('being processed') ||
+      msg.toLowerCase().includes('under processing')
+    ) {
       return { ResultCode: 'PENDING', ResultDesc: 'Transaction is still being processed on M-Pesa.' };
     }
 

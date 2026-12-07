@@ -46,6 +46,15 @@ export const recordReferralCommission = async ({
   const amountNum = Number(paidAmount || 0);
   if (!(amountNum > 0)) return null;
 
+  // Idempotency: do not create duplicate referral payouts for the same payment sourceId
+  if (paymentId) {
+    const [existingPayout] = await connection.query(
+      `SELECT id FROM payout WHERE sourceId = ? AND type = 'REFERRAL' LIMIT 1`,
+      [paymentId]
+    );
+    if (existingPayout.length > 0) return existingPayout[0];
+  }
+
   const [tenantRows] = await connection.query(
     `SELECT businessName, referredById FROM tenant WHERE id = ? LIMIT 1`,
     [tenantId]
@@ -54,7 +63,7 @@ export const recordReferralCommission = async ({
   const referredById = tenantRows[0]?.referredById;
   if (!referredById) return null;
 
-  // Anti-fraud: block self-referrals (same tenant, email, or normalized phone)
+  // Anti-fraud: block self-referrals (same tenant or same email)
   const [refOwners] = await connection.query(
     `SELECT id, tenantId, email, phone FROM user WHERE id = ? OR tenantId = ? LIMIT 1`,
     [referredById, referredById]
@@ -69,8 +78,7 @@ export const recordReferralCommission = async ({
   const isSelfReferral =
     !refOwner ||
     refOwner.tenantId === tenantId ||
-    (subOwner && refOwner.email && subOwner.email && refOwner.email.toLowerCase() === subOwner.email.toLowerCase()) ||
-    (subOwner && refOwner.phone && subOwner.phone && refOwner.phone === subOwner.phone);
+    (subOwner && refOwner.email && subOwner.email && refOwner.email.toLowerCase() === subOwner.email.toLowerCase());
 
   if (isSelfReferral) {
     console.warn(`[REFERRAL] Skipped self-referral payout for tenant ${tenantId}`);
@@ -465,16 +473,37 @@ export const handlePaymentCallback = async (reference, transactionId, success, m
 const recentStkQueryTimestamps = new Map();
 
 export const resolveStkPaymentVerification = async (payment) => {
-  if (payment.status !== 2) return payment;
+  // Always inspect latest DB row first in case callback just finalized it
+  const [freshRows] = await db.query(`SELECT * FROM payment WHERE id = ? LIMIT 1`, [payment.id]);
+  const latestPayment = freshRows[0] || payment;
+  if (latestPayment.status !== 2) return latestPayment;
 
-  const checkoutRequestId = payment.mpesaRequestId;
+  const checkoutRequestId = latestPayment.mpesaRequestId;
   if (!checkoutRequestId) {
     return {
-      ...payment,
-      message: payment.reference?.startsWith('SUB-MAN-')
+      ...latestPayment,
+      message: latestPayment.reference?.startsWith('SUB-MAN-')
         ? 'Manual payment is awaiting admin verification.'
         : 'Payment is still awaiting confirmation.'
     };
+  }
+
+  // Check if M-Pesa callback already landed in mpesalog
+  const [cbLogs] = await db.query(
+    `SELECT status, resultCode, resultDesc FROM mpesalog WHERE checkoutRequestId = ? AND type = 1 ORDER BY createdAt DESC LIMIT 1`,
+    [checkoutRequestId]
+  );
+  if (cbLogs.length > 0) {
+    const cb = cbLogs[0];
+    if (String(cb.resultCode) === '0') {
+      await handlePaymentCallback(latestPayment.reference, checkoutRequestId, true, cb.resultDesc || 'Success');
+      return { ...latestPayment, status: 0, message: cb.resultDesc || 'Success' };
+    }
+    if (cb.resultCode !== null && String(cb.resultCode) !== '0') {
+      const failStatus = String(cb.resultCode) === '1032' ? 3 : 1;
+      await db.query(`UPDATE payment SET status = ?, message = ?, updatedAt = NOW() WHERE id = ?`, [failStatus, cb.resultDesc || 'Failed', latestPayment.id]);
+      return { ...latestPayment, status: failStatus, message: cb.resultDesc || 'Failed' };
+    }
   }
 
   // Throttle repeated Daraja STK Query calls per checkoutRequestId (min 8s gap) to prevent 429 rate limits
@@ -482,7 +511,7 @@ export const resolveStkPaymentVerification = async (payment) => {
   const lastQueriedAt = recentStkQueryTimestamps.get(checkoutRequestId) || 0;
   if (nowMs - lastQueriedAt < 8000) {
     return {
-      ...payment,
+      ...latestPayment,
       message: 'Waiting for M-Pesa PIN confirmation…'
     };
   }
@@ -492,11 +521,9 @@ export const resolveStkPaymentVerification = async (payment) => {
   try {
     result = await queryStkPush(checkoutRequestId);
   } catch (queryErr) {
-    // Daraja STK query endpoint intermittently returns 429 or "Service is temporarily unavailable";
-    // treat as still pending instead of throwing HTTP 500 alerts.
-    console.warn(`[STK-QUERY] Transient query error for ${payment.id}:`, queryErr.message);
+    console.warn(`[STK-QUERY] Transient query error for ${latestPayment.id}:`, queryErr.message);
     return {
-      ...payment,
+      ...latestPayment,
       transientQueryError: true,
       message: 'Awaiting M-Pesa confirmation. Try again in a few seconds.'
     };
@@ -506,19 +533,19 @@ export const resolveStkPaymentVerification = async (payment) => {
   const code = String(result.ResultCode || '');
 
   if (code === '0') {
-    await handlePaymentCallback(payment.reference, checkoutRequestId, true, message);
-    return { ...payment, status: 0, message, result };
+    await handlePaymentCallback(latestPayment.reference, checkoutRequestId, true, message);
+    return { ...latestPayment, status: 0, message, result };
   }
 
   // Handle all Safaricom terminal failure codes (1032 Cancel, 1037/1038 Timeout/No response, 1 Balance, 2001 Wrong PIN, 1019 Expired, etc.)
   const isTerminalCode = /^\d+$/.test(code) && code !== '0';
   if (isTerminalCode) {
     const status = code === '1032' ? 3 : 1;
-    await db.query(`UPDATE payment SET status = ?, message = ?, updatedAt = NOW() WHERE id = ?`, [status, message, payment.id]);
-    return { ...payment, status, message, result };
+    await db.query(`UPDATE payment SET status = ?, message = ?, updatedAt = NOW() WHERE id = ?`, [status, message, latestPayment.id]);
+    return { ...latestPayment, status, message, result };
   }
 
-  return { ...payment, message, result };
+  return { ...latestPayment, message, result };
 };
 
 export const verifyPayment = async (req, res) => {
@@ -721,9 +748,12 @@ export const getMyReferrals = async (req, res) => {
         ) as payouts
       FROM tenant t
       LEFT JOIN subscription s ON s.tenantId = t.id
-      WHERE t.referredById = ? OR t.referredById IN (SELECT id FROM user WHERE tenantId = ?) OR t.referredById = ?
+      WHERE t.referredById = ?
+         OR t.referredById IN (SELECT id FROM user WHERE tenantId = ?)
+         OR t.referredById = ?
+         OR UPPER(t.referredById) = (SELECT UPPER(referralCode) FROM tenant WHERE id = ? LIMIT 1)
       ORDER BY t.createdAt DESC
-    `, [userId, tenantId, tenantId, userId, tenantId, tenantId]);
+    `, [userId, tenantId, tenantId, userId, tenantId, tenantId, tenantId]);
 
     // Format the output
     const formatted = rows.map(r => {
