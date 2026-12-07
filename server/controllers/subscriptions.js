@@ -16,15 +16,88 @@ export const PLAN_PRICES = {
 //   MAX:  1, // Business Pro
 // };
 
+export const HLYNK_SHARE_RATE = 0.75;
+export const REFERRER_SHARE_RATE = 0.25;
+
+// Legacy exports preserved only for backward compatibility if referenced elsewhere
 export const REFERRAL_BONUSES = {
   PLUS: 1000,
   MAX: 2000
 };
-
-// One-time retention bonus paid when a referred business completes its 2nd renewal
 export const SECOND_RENEWAL_BONUSES = {
   PLUS: 1225,
   MAX: 2100
+};
+
+export const calculateReferrerSplit = (paidAmount) => {
+  const gross = Math.max(0, Number(paidAmount || 0));
+  const referrerShare = Math.round(gross * REFERRER_SHARE_RATE);
+  const hlynkShare = Math.max(0, gross - referrerShare);
+  return { gross, referrerShare, hlynkShare, referrerRate: REFERRER_SHARE_RATE, hlynkRate: HLYNK_SHARE_RATE };
+};
+
+export const recordReferralCommission = async ({
+  connection = db,
+  tenantId,
+  paymentId,
+  paidAmount,
+  plan
+}) => {
+  const amountNum = Number(paidAmount || 0);
+  if (!(amountNum > 0)) return null;
+
+  const [tenantRows] = await connection.query(
+    `SELECT businessName, referredById FROM tenant WHERE id = ? LIMIT 1`,
+    [tenantId]
+  );
+  const tenantName = tenantRows[0]?.businessName || 'New Shop';
+  const referredById = tenantRows[0]?.referredById;
+  if (!referredById) return null;
+
+  // Anti-fraud: block self-referrals (same tenant, email, or normalized phone)
+  const [refOwners] = await connection.query(
+    `SELECT id, tenantId, email, phone FROM user WHERE id = ? OR tenantId = ? LIMIT 1`,
+    [referredById, referredById]
+  );
+  const [subOwners] = await connection.query(
+    `SELECT id, tenantId, email, phone FROM user WHERE tenantId = ? ORDER BY createdAt ASC LIMIT 1`,
+    [tenantId]
+  );
+
+  const refOwner = refOwners[0];
+  const subOwner = subOwners[0];
+  const isSelfReferral =
+    !refOwner ||
+    refOwner.tenantId === tenantId ||
+    (subOwner && refOwner.email && subOwner.email && refOwner.email.toLowerCase() === subOwner.email.toLowerCase()) ||
+    (subOwner && refOwner.phone && subOwner.phone && refOwner.phone === subOwner.phone);
+
+  if (isSelfReferral) {
+    console.warn(`[REFERRAL] Skipped self-referral payout for tenant ${tenantId}`);
+    return null;
+  }
+
+  const { referrerShare, hlynkShare } = calculateReferrerSplit(amountNum);
+  if (!(referrerShare > 0)) return null;
+
+  const displayPlanName = getPlanDisplayName(plan);
+  const payoutId = ulid();
+  const payoutNote = `25% referral cut on KES ${amountNum.toLocaleString()} (hlynk 75%: KES ${hlynkShare.toLocaleString()}) — ${displayPlanName} (${tenantName})`;
+
+  await connection.query(`
+    INSERT INTO payout (id, tenantId, amount, status, type, refereeId, sourceId, message, createdAt)
+    VALUES (?, ?, ?, 'PENDING', 'REFERRAL', ?, ?, ?, NOW())
+  `, [
+    payoutId,
+    tenantId,
+    referrerShare,
+    referredById,
+    paymentId,
+    payoutNote
+  ]);
+
+  console.log(`[REFERRAL] 25% Payout ${payoutId} logged for ${referredById} (Client Paid: ${amountNum}, Referrer 25%: ${referrerShare}, hlynk 75%: ${hlynkShare})`);
+  return { payoutId, referrerShare, hlynkShare };
 };
 
 export const getPlanDisplayName = (plan) => {
@@ -357,76 +430,23 @@ export const handlePaymentCallback = async (reference, transactionId, success, m
           VALUES (?, ?, ?, ?, 'success', 0, NOW())
         `, [ulid(), payment.tenantId, notificationTitle, notificationMsg]);
 
-        // 6. REFERRAL PAYOUT LOGIC
-        const [tenantRows] = await connection.query(`SELECT businessName, referredById FROM tenant WHERE id = ?`, [payment.tenantId]);
+        // 6. Notify Admins & Record 75% / 25% Referral Commission
+        const [tenantRows] = await connection.query(`SELECT businessName FROM tenant WHERE id = ?`, [payment.tenantId]);
         const tenantName = tenantRows[0]?.businessName || 'Vendor';
-        const referredById = tenantRows[0]?.referredById;
 
-        // 7. Notify Admins
         await createAdminNotification({
           title: '💰 Subscription Payment Confirmed',
           message: `${tenantName} payment of KES ${Number(payment.amount || 0).toLocaleString()} for ${displayPlanName} (+${daysToReward} days) is settled.`,
           type: 'success'
         });
 
-        if (referredById && REFERRAL_BONUSES[payment.plan] && Number(payment.amount || 0) > 0) {
-          const baseCommission = REFERRAL_BONUSES[payment.plan];
-
-          // Anti-fraud: block self-referrals (same tenant, email, or normalized phone)
-          const [refOwners] = await connection.query(
-            `SELECT id, tenantId, email, phone FROM user WHERE id = ? OR tenantId = ? LIMIT 1`,
-            [referredById, referredById]
-          );
-          const [subOwners] = await connection.query(
-            `SELECT id, tenantId, email, phone FROM user WHERE tenantId = ? ORDER BY createdAt ASC LIMIT 1`,
-            [payment.tenantId]
-          );
-
-          const refOwner = refOwners[0];
-          const subOwner = subOwners[0];
-          const isSelfReferral =
-            !refOwner ||
-            refOwner.tenantId === payment.tenantId ||
-            (subOwner && refOwner.email && subOwner.email && refOwner.email.toLowerCase() === subOwner.email.toLowerCase()) ||
-            (subOwner && refOwner.phone && subOwner.phone && refOwner.phone === subOwner.phone);
-
-          if (isSelfReferral) {
-            console.warn(`[REFERRAL] Skipped self-referral payout for tenant ${payment.tenantId}`);
-          } else {
-            // Count prior settled referral payouts for this tenant to detect the 2nd renewal
-            const [priorRows] = await connection.query(
-              `SELECT COUNT(*) as cnt FROM payout WHERE tenantId = ? AND type = 'REFERRAL'`,
-              [payment.tenantId]
-            );
-            const priorCount = Number(priorRows[0]?.cnt || 0);
-            const isSecondRenewal = priorCount === 1;
-            const retentionBonus = isSecondRenewal ? (SECOND_RENEWAL_BONUSES[payment.plan] || 0) : 0;
-            const totalPayout = baseCommission + retentionBonus;
-
-            const payoutId = ulid();
-            const [subTenants] = await connection.query(
-              `SELECT businessName FROM tenant WHERE id = ? LIMIT 1`,
-              [payment.tenantId]
-            );
-            const subBusinessName = subTenants[0]?.businessName || 'New Shop';
-            const payoutNote = isSecondRenewal
-              ? `Referral commission + 2nd renewal bonus for ${displayPlanName} (${subBusinessName})`
-              : `Referral commission for ${displayPlanName} (${subBusinessName})`;
-
-            await connection.query(`
-              INSERT INTO payout (id, tenantId, amount, status, type, refereeId, sourceId, message, createdAt)
-              VALUES (?, ?, ?, 'PENDING', 'REFERRAL', ?, ?, ?, NOW())
-            `, [
-              payoutId,
-              payment.tenantId,
-              totalPayout,
-              referredById,
-              payment.id,
-              payoutNote
-            ]);
-            console.log(`[REFERRAL] Payout ${payoutId} logged for ${referredById} (Amount: ${totalPayout}, 2ndRenewalBonus: ${retentionBonus})`);
-          }
-        }
+        await recordReferralCommission({
+          connection,
+          tenantId: payment.tenantId,
+          paymentId: payment.id,
+          paidAmount: payment.amount,
+          plan: payment.plan
+        });
       }
 
       await connection.commit();
@@ -680,6 +700,12 @@ export const getMyReferrals = async (req, res) => {
         s.planName,
         s.status as subStatus,
         s.trialEndDate,
+        s.customMonthlyPrice,
+        (
+          SELECT COALESCE(SUM(pay.amount), 0)
+          FROM payment pay
+          WHERE pay.tenantId = t.id AND pay.transactionType = 'SUBSCRIPTION' AND pay.status = 0
+        ) as totalPaid,
         (
           SELECT JSON_ARRAYAGG(
             JSON_OBJECT(
@@ -709,8 +735,15 @@ export const getMyReferrals = async (req, res) => {
       } catch (e) {
         payouts = [];
       }
+      const monthlyRate = r.customMonthlyPrice != null ? Number(r.customMonthlyPrice) : null;
+      const expectedCommission25 = monthlyRate && monthlyRate > 0 ? Math.round(monthlyRate * REFERRER_SHARE_RATE) : null;
+      const totalEarned = payouts.reduce((sum, p) => sum + Number(p.amount || 0), 0);
       return {
         ...r,
+        customMonthlyPrice: monthlyRate,
+        expectedCommission25,
+        totalPaid: Number(r.totalPaid || 0),
+        totalEarned,
         payouts
       };
     });

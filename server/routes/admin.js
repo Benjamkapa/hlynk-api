@@ -4,6 +4,7 @@ import {
   listTenants, 
   getSystemHealth, 
   getSubscriptions,
+  getReferralRegistry,
   getPendingSubscriptionPayments,
   approveSubscriptionPayment,
   rejectSubscriptionPayment,
@@ -80,6 +81,7 @@ router.put('/tenants/:id/payout-account', updateTenantPayoutAccount);
 
 router.get('/health', getSystemHealth);
 router.get('/subscriptions', getSubscriptions);
+router.get('/subscriptions/referrers', getReferralRegistry);
 router.get('/subscriptions/pending-payments', getPendingSubscriptionPayments);
 router.post('/subscriptions/payments/:paymentId/approve', approveSubscriptionPayment);
 router.post('/subscriptions/payments/:paymentId/reject', rejectSubscriptionPayment);

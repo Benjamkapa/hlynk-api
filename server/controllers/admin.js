@@ -9,8 +9,10 @@ import {
   getPlanDisplayName,
   dispatchSubscriptionStkPush,
   resolveStkPaymentVerification,
-  REFERRAL_BONUSES,
-  SECOND_RENEWAL_BONUSES
+  recordReferralCommission,
+  calculateReferrerSplit,
+  REFERRER_SHARE_RATE,
+  HLYNK_SHARE_RATE
 } from './subscriptions.js';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
@@ -442,11 +444,21 @@ export const getSubscriptions = async (req, res) => {
           s.*, 
           ANY_VALUE(t.businessName) as businessName, 
           ANY_VALUE(t.slug) as slug, 
+          ANY_VALUE(t.referredById) as referredById,
           ANY_VALUE(u.email) as email, 
-          ANY_VALUE(u.phone) as phone 
+          ANY_VALUE(u.phone) as phone,
+          ANY_VALUE(COALESCE(refU.name, refU2.name)) as referrerName,
+          ANY_VALUE(COALESCE(refU.phone, refU2.phone)) as referrerPhone,
+          ANY_VALUE(COALESCE(refU.email, refU2.email)) as referrerEmail,
+          ANY_VALUE(COALESCE(refT.businessName, refT2.businessName)) as referrerBusinessName,
+          ANY_VALUE(COALESCE(refT.referralCode, refT2.referralCode)) as referrerCode
         FROM subscription s
         JOIN tenant t ON s.tenantId = t.id
         LEFT JOIN user u ON u.tenantId = t.id AND u.role = 'PROVIDER'
+        LEFT JOIN user refU ON t.referredById = refU.id
+        LEFT JOIN tenant refT ON refU.tenantId = refT.id
+        LEFT JOIN tenant refT2 ON t.referredById = refT2.id
+        LEFT JOIN user refU2 ON refT2.id = refU2.tenantId AND refU2.role = 'PROVIDER'
         WHERE 1=1
       `;
 
@@ -501,6 +513,17 @@ export const getSubscriptions = async (req, res) => {
         daysRemaining,
         customMonthlyPrice: i.customMonthlyPrice != null ? Number(i.customMonthlyPrice) : null,
         billingNote: i.billingNote || null,
+        referredById: i.referredById || null,
+        referrer: i.referredById
+          ? {
+              id: i.referredById,
+              name: i.referrerName || i.referrerBusinessName || 'Referrer',
+              businessName: i.referrerBusinessName || null,
+              phone: i.referrerPhone || null,
+              email: i.referrerEmail || null,
+              code: i.referrerCode || null,
+            }
+          : null,
         tenant: { businessName: i.businessName, slug: i.slug, email: i.email, phone: i.phone }
       };
     });
@@ -1082,6 +1105,8 @@ export const upgradePlan = async (req, res) => {
     mode = 'KEEP_OR_30',
     customMonthlyPrice,
     billingNote,
+    referredById,
+    referrerCode,
     recordPayment,
     reason
   } = req.body;
@@ -1165,6 +1190,30 @@ export const upgradePlan = async (req, res) => {
       await db.query(`UPDATE tenant SET isTrial = 0, updatedAt = NOW() WHERE id = ?`, [id]);
     }
 
+    // Assign or clear referrer attribution when requested by Admin
+    if (referredById !== undefined || referrerCode !== undefined) {
+      let resolvedRefId = null;
+      const candidateRef = referrerCode ? String(referrerCode).trim() : (referredById ? String(referredById).trim() : '');
+      if (candidateRef) {
+        const [refLookup] = await db.query(
+          `SELECT u.id as userId, t.id as tenantId
+           FROM tenant t
+           LEFT JOIN user u ON u.tenantId = t.id AND u.role = 'PROVIDER'
+           WHERE t.id = ? OR u.id = ? OR UPPER(t.referralCode) = UPPER(?)
+           LIMIT 1`,
+          [candidateRef, candidateRef, candidateRef]
+        );
+        if (refLookup.length === 0) {
+          return res.status(404).json({ success: false, message: 'Selected referrer / referral code was not found' });
+        }
+        if (refLookup[0].tenantId === id) {
+          return res.status(400).json({ success: false, message: 'A business cannot be linked as its own referrer' });
+        }
+        resolvedRefId = refLookup[0].userId || refLookup[0].tenantId;
+      }
+      await db.query(`UPDATE tenant SET referredById = ?, updatedAt = NOW() WHERE id = ?`, [resolvedRefId, id]);
+    }
+
     // Optionally record an offline / agreed payment alongside activation
     let paymentId = null;
     if (recordPayment && Number(recordPayment.amount) > 0 && !isTrialMode) {
@@ -1190,22 +1239,14 @@ export const upgradePlan = async (req, res) => {
         JSON.stringify({ daysToReward: rewardDays, recordedBy: req.user?.userId || 'admin', method: methodLabel })
       ]);
 
-      // Credit referral commission if applicable
-      const [tenantRows] = await db.query(`SELECT businessName, referredById FROM tenant WHERE id = ?`, [id]);
-      const referredById = tenantRows[0]?.referredById;
-      const businessName = tenantRows[0]?.businessName || 'Tenant';
-      if (referredById && REFERRAL_BONUSES[targetPlan]) {
-        const [refOwners] = await db.query(`SELECT id, tenantId FROM user WHERE id = ? OR tenantId = ? LIMIT 1`, [referredById, referredById]);
-        if (refOwners[0] && refOwners[0].tenantId !== id) {
-          const [priorRows] = await db.query(`SELECT COUNT(*) as cnt FROM payout WHERE tenantId = ? AND type = 'REFERRAL'`, [id]);
-          const isSecond = Number(priorRows[0]?.cnt || 0) === 1;
-          const totalPayout = REFERRAL_BONUSES[targetPlan] + (isSecond ? (SECOND_RENEWAL_BONUSES[targetPlan] || 0) : 0);
-          await db.query(`
-            INSERT INTO payout (id, tenantId, amount, status, type, refereeId, sourceId, message, createdAt)
-            VALUES (?, ?, ?, 'PENDING', 'REFERRAL', ?, ?, ?, NOW())
-          `, [ulid(), id, totalPayout, referredById, paymentId, `Referral commission for ${displayPlan} (${businessName})`]);
-        }
-      }
+      // Automatically credit 25% referral cut (75% hlynk / 25% referrer) if tenant is attributed
+      await recordReferralCommission({
+        connection: db,
+        tenantId: id,
+        paymentId,
+        paidAmount,
+        plan: targetPlan
+      });
     }
 
     const notifTitle = isTrialMode ? '⏳ Trial Extended!' : '🎉 Package Updated!';
@@ -2164,6 +2205,184 @@ export const registerTenant = async (req, res) => {
   }
 };
 
+export const getReferralRegistry = async (req, res) => {
+  try {
+    // 1. All customer partners eligible to refer businesses (plus their referral code & payout account)
+    const [partnerRows] = await db.query(`
+      SELECT
+        t.id as tenantId,
+        t.businessName,
+        t.referralCode,
+        t.payoutAccount,
+        ANY_VALUE(u.id) as userId,
+        ANY_VALUE(u.name) as name,
+        ANY_VALUE(u.phone) as phone,
+        ANY_VALUE(u.email) as email
+      FROM tenant t
+      JOIN user u ON u.tenantId = t.id AND u.role = 'PROVIDER'
+      WHERE t.isActive = 1
+        AND t.id NOT IN (SELECT DISTINCT COALESCE(tenantId, '') FROM user WHERE role = 'SUPER_ADMIN')
+      GROUP BY t.id, t.businessName, t.referralCode, t.payoutAccount
+      ORDER BY t.businessName ASC
+    `);
+
+    // 2. All attributed businesses with paid totals & payout totals
+    const [attrRows] = await db.query(`
+      SELECT
+        t.id as tenantId,
+        t.businessName,
+        t.slug,
+        t.referredById,
+        t.createdAt as joinedAt,
+        s.planName,
+        s.status as subStatus,
+        s.endDate,
+        s.trialEndDate,
+        s.customMonthlyPrice,
+        ANY_VALUE(u.name) as contactName,
+        ANY_VALUE(u.phone) as contactPhone,
+        ANY_VALUE(u.email) as contactEmail,
+        ANY_VALUE(COALESCE(refU.id, refU2.id)) as resolvedReferrerUserId,
+        ANY_VALUE(COALESCE(refT.id, refT2.id)) as resolvedReferrerTenantId,
+        ANY_VALUE(COALESCE(refU.name, refU2.name)) as referrerName,
+        ANY_VALUE(COALESCE(refU.phone, refU2.phone)) as referrerPhone,
+        ANY_VALUE(COALESCE(refU.email, refU2.email)) as referrerEmail,
+        ANY_VALUE(COALESCE(refT.businessName, refT2.businessName)) as referrerBusinessName,
+        ANY_VALUE(COALESCE(refT.referralCode, refT2.referralCode)) as referrerCode,
+        ANY_VALUE(COALESCE(refT.payoutAccount, refT2.payoutAccount, refU.phone, refU2.phone)) as referrerPayoutPhone,
+        (
+          SELECT COALESCE(SUM(pay.amount), 0)
+          FROM payment pay
+          WHERE pay.tenantId = t.id AND pay.transactionType = 'SUBSCRIPTION' AND pay.status = 0
+        ) as totalClientPaid,
+        (
+          SELECT COALESCE(SUM(po.amount), 0)
+          FROM payout po
+          WHERE po.tenantId = t.id AND po.type = 'REFERRAL'
+        ) as totalReferrerPayouts,
+        (
+          SELECT COALESCE(SUM(po.amount), 0)
+          FROM payout po
+          WHERE po.tenantId = t.id AND po.type = 'REFERRAL' AND po.status IN ('PENDING', 'FAILED')
+        ) as pendingReferrerPayout
+      FROM tenant t
+      LEFT JOIN subscription s ON s.tenantId = t.id
+      LEFT JOIN user u ON u.tenantId = t.id AND u.role = 'PROVIDER'
+      LEFT JOIN user refU ON t.referredById = refU.id
+      LEFT JOIN tenant refT ON refU.tenantId = refT.id
+      LEFT JOIN tenant refT2 ON t.referredById = refT2.id
+      LEFT JOIN user refU2 ON refT2.id = refU2.tenantId AND refU2.role = 'PROVIDER'
+      WHERE t.referredById IS NOT NULL AND t.referredById != ''
+      GROUP BY t.id, t.businessName, t.slug, t.referredById, t.createdAt, s.planName, s.status, s.endDate, s.trialEndDate, s.customMonthlyPrice
+      ORDER BY t.createdAt DESC
+    `);
+
+    const attributions = attrRows.map((a) => {
+      const totalPaid = Number(a.totalClientPaid || 0);
+      const { referrerShare: total25FromPaid, hlynkShare: total75Retained } = calculateReferrerSplit(totalPaid);
+      const loggedCommission = Number(a.totalReferrerPayouts || 0);
+      const monthlyRate = a.customMonthlyPrice != null ? Number(a.customMonthlyPrice) : null;
+      const monthlySplit = monthlyRate ? calculateReferrerSplit(monthlyRate) : null;
+      const subStatusLabel = a.subStatus === 0 ? 'ACTIVE' : a.subStatus === 2 ? 'TRIAL' : 'EXPIRED';
+
+      return {
+        tenantId: a.tenantId,
+        businessName: a.businessName,
+        slug: a.slug,
+        contactName: a.contactName,
+        contactPhone: a.contactPhone,
+        contactEmail: a.contactEmail,
+        joinedAt: a.joinedAt,
+        planName: a.planName,
+        planLabel: getPlanDisplayName(a.planName),
+        status: subStatusLabel,
+        customMonthlyPrice: monthlyRate,
+        monthlyReferrerCut: monthlySplit ? monthlySplit.referrerShare : null,
+        monthlyHlynkShare: monthlySplit ? monthlySplit.hlynkShare : null,
+        totalPaid,
+        totalReferrerCut: loggedCommission > 0 ? loggedCommission : total25FromPaid,
+        totalHlynkShare: total75Retained,
+        pendingPayout: Number(a.pendingReferrerPayout || 0),
+        referredById: a.referredById,
+        referrer: {
+          userId: a.resolvedReferrerUserId,
+          tenantId: a.resolvedReferrerTenantId,
+          name: a.referrerName || a.referrerBusinessName || 'Referrer',
+          businessName: a.referrerBusinessName || null,
+          phone: a.referrerPayoutPhone || a.referrerPhone || null,
+          email: a.referrerEmail || null,
+          code: a.referrerCode || null,
+        }
+      };
+    });
+
+    // Aggregate per partner
+    const partnerMap = new Map();
+    for (const p of partnerRows) {
+      partnerMap.set(p.tenantId, {
+        userId: p.userId,
+        tenantId: p.tenantId,
+        name: p.name,
+        businessName: p.businessName,
+        phone: p.payoutAccount || p.phone,
+        email: p.email,
+        referralCode: p.referralCode,
+        referredCount: 0,
+        activeClientsCount: 0,
+        totalClientPaid: 0,
+        totalReferrerCut: 0,
+        totalHlynkShare: 0,
+        pendingPayout: 0,
+      });
+    }
+
+    for (const attr of attributions) {
+      const key = attr.referrer.tenantId;
+      if (!key || !partnerMap.has(key)) continue;
+      const entry = partnerMap.get(key);
+      entry.referredCount += 1;
+      if (attr.status === 'ACTIVE') entry.activeClientsCount += 1;
+      entry.totalClientPaid += attr.totalPaid;
+      entry.totalReferrerCut += attr.totalReferrerCut;
+      entry.totalHlynkShare += attr.totalHlynkShare;
+      entry.pendingPayout += attr.pendingPayout;
+    }
+
+    const partners = Array.from(partnerMap.values()).sort(
+      (a, b) => b.totalReferrerCut - a.totalReferrerCut || b.referredCount - a.referredCount
+    );
+
+    const summary = attributions.reduce(
+      (acc, a) => {
+        acc.totalAttributedClients += 1;
+        acc.totalClientPaid += a.totalPaid;
+        acc.totalHlynk75 += a.totalHlynkShare;
+        acc.totalReferrer25 += a.totalReferrerCut;
+        acc.totalPendingPayout += a.pendingPayout;
+        return acc;
+      },
+      {
+        totalAttributedClients: 0,
+        activeReferrersCount: partners.filter((p) => p.referredCount > 0).length,
+        totalClientPaid: 0,
+        totalHlynk75: 0,
+        totalReferrer25: 0,
+        totalPendingPayout: 0,
+        referrerRate: REFERRER_SHARE_RATE,
+        hlynkRate: HLYNK_SHARE_RATE,
+      }
+    );
+
+    return res.json({
+      success: true,
+      data: { summary, partners, attributions }
+    });
+  } catch (err) {
+    console.error('[REFERRAL-REGISTRY] Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load referral registry' });
+  }
+};
+
 export const getPayouts = async (req, res) => {
   try {
     const PLATFORM_SHARE_RATE = 0.15;
@@ -2186,10 +2405,14 @@ export const getPayouts = async (req, res) => {
         ANY_VALUE(COALESCE(refT.referralCode, refT2.referralCode)) as referrerCode,
         t.businessName,
         ANY_VALUE(u.phone) as tenantPhone,
-        t.payoutAccount
+        t.payoutAccount,
+        ANY_VALUE(pay.amount) as clientPaidAmount,
+        ANY_VALUE(pay.plan) as paidPlan,
+        ANY_VALUE(pay.mpesaReceipt) as paymentReceipt
       FROM payout p
       JOIN tenant t ON p.tenantId = t.id
       LEFT JOIN user u ON t.id = u.tenantId AND u.role = 'PROVIDER'
+      LEFT JOIN payment pay ON pay.id = p.sourceId
       LEFT JOIN user refU ON COALESCE(p.refereeId, t.referredById) = refU.id
       LEFT JOIN tenant refT ON refU.tenantId = refT.id
       LEFT JOIN tenant refT2 ON COALESCE(p.refereeId, t.referredById) = refT2.id
@@ -2214,11 +2437,16 @@ export const getPayouts = async (req, res) => {
         ? (p.referrerName || p.referrerBusinessName || 'Referrer')
         : (p.businessName || 'Vendor');
 
+      const clientPaidAmount = p.clientPaidAmount != null ? Number(p.clientPaidAmount) : null;
+      const split = clientPaidAmount != null ? calculateReferrerSplit(clientPaidAmount) : null;
+
       return {
         ...p,
         message: cleanMessage,
         destinationPhone,
-        recipientName
+        recipientName,
+        clientPaidAmount,
+        hlynkShareAmount: split ? split.hlynkShare : null
       };
     });
 
