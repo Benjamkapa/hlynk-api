@@ -347,6 +347,16 @@ const startServer = async () => {
         await db.query('ALTER TABLE payment ADD COLUMN meta JSON DEFAULT NULL');
       }
 
+      // Subscription custom billing columns (tailored enterprise rates & notes)
+      const [subCols] = await db.query('DESCRIBE subscription').catch(() => [[]]);
+      const subColNames = subCols.map(c => c.Field);
+      if (subColNames.length && !subColNames.includes('customMonthlyPrice')) {
+        await db.query('ALTER TABLE subscription ADD COLUMN customMonthlyPrice DECIMAL(10,2) DEFAULT NULL AFTER endDate');
+      }
+      if (subColNames.length && !subColNames.includes('billingNote')) {
+        await db.query('ALTER TABLE subscription ADD COLUMN billingNote VARCHAR(255) DEFAULT NULL AFTER customMonthlyPrice');
+      }
+
       // Universal Engine migrations for Tenant, Payment, Expense
       if (!tenantColNames.includes('businessType')) {
         await db.query('ALTER TABLE tenant ADD COLUMN businessType VARCHAR(50) DEFAULT "RETAIL"');

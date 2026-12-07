@@ -1,5 +1,6 @@
 import { db } from '../dbms/mysql.js';
 import { initiateStkPush, queryStkPush } from '../utils/mpesa.js';
+import { validateKenyanPhone } from '../utils/phone.js';
 import { ulid } from 'ulid';
 import { createAdminNotification } from './notifications.js';
 
@@ -24,6 +25,24 @@ export const REFERRAL_BONUSES = {
 export const SECOND_RENEWAL_BONUSES = {
   PLUS: 1225,
   MAX: 2100
+};
+
+export const getPlanDisplayName = (plan) => {
+  const code = String(plan || '').toUpperCase();
+  if (code === 'MAX') return 'Business Pro';
+  if (code === 'PLUS' || code === 'LITE') return 'Starter';
+  if (code === 'TRIAL') return 'Free Trial';
+  return code || 'Tailored';
+};
+
+export const calculateSubscriptionCycle = (monthlyRate, months = 1) => {
+  const normalizedMonths = Math.max(1, parseInt(months, 10) || 1);
+  const daysToReward =
+    normalizedMonths === 6 ? 180 : normalizedMonths === 12 ? 365 : normalizedMonths * 30;
+  const discountMultiplier =
+    normalizedMonths === 6 ? 0.95 : normalizedMonths === 12 ? 0.9 : 1;
+  const finalAmount = Math.round(Number(monthlyRate || 0) * normalizedMonths * discountMultiplier);
+  return { months: normalizedMonths, daysToReward, finalAmount };
 };
 
 export const getMySubscription = async (req, res) => {
@@ -88,9 +107,79 @@ export const getBillingHistory = async (req, res) => {
   }
 };
 
+export const dispatchSubscriptionStkPush = async ({
+  tenantId,
+  phone,
+  amount,
+  plan,
+  reference,
+  meta,
+  customerName,
+  initiatorName
+}) => {
+  const phoneCheck = validateKenyanPhone(phone);
+  if (!phoneCheck.isValid) {
+    const err = new Error(phoneCheck.error || 'A valid 10-digit Kenyan phone number (07xx or 01xx) is required.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const normalizedPhone = phoneCheck.normalized;
+  const roundedAmount = Math.round(Number(amount));
+  if (!(roundedAmount > 0)) {
+    const err = new Error('A valid positive amount is required for M-Pesa payment.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const paymentId = ulid();
+  await db.query(`
+    INSERT INTO payment (id, tenantId, amount, phone, plan, status, reference, transactionType, createdAt, meta) 
+    VALUES (?, ?, ?, ?, ?, 2, ?, 'SUBSCRIPTION', NOW(), ?)
+  `, [paymentId, tenantId, roundedAmount, normalizedPhone, plan, reference, JSON.stringify(meta || {})]);
+
+  const [tenants] = await db.query(`SELECT businessName FROM tenant WHERE id = ?`, [tenantId]);
+  const tenantName = tenants[0]?.businessName || 'Tenant';
+
+  try {
+    const result = await initiateStkPush(
+      { phone: normalizedPhone, amount: roundedAmount, reference },
+      null,
+      {
+        customerName: customerName || tenantName,
+        initiatorName: initiatorName || customerName || 'System',
+        tenantName,
+        tenantId
+      }
+    );
+
+    if (result.CheckoutRequestID) {
+      await db.query(`UPDATE payment SET mpesaRequestId = ? WHERE id = ?`, [result.CheckoutRequestID, paymentId]);
+    }
+
+    return {
+      paymentId,
+      checkoutRequestId: result.CheckoutRequestID || null,
+      phone: normalizedPhone,
+      amount: roundedAmount
+    };
+  } catch (pushErr) {
+    await db.query(`UPDATE payment SET status = 4, message = ?, updatedAt = NOW() WHERE id = ?`, [
+      pushErr.message || 'STK Push failed to initiate',
+      paymentId
+    ]).catch(() => {});
+    throw pushErr;
+  }
+};
+
 export const initiateRenewal = async (req, res) => {
   const { tenantId } = req.user;
   const { phone, months = 1, plan } = req.body;
+  const targetPhone = phone || req.user.phone;
+
+  if (!targetPhone) {
+    return res.status(400).json({ success: false, message: 'An M-Pesa phone number is required' });
+  }
 
   try {
     const limit = process.env.NODE_ENV === 'development' ? 7 : 5;
@@ -103,59 +192,55 @@ export const initiateRenewal = async (req, res) => {
     if (subs.length === 0) return res.status(404).json({ success: false, message: 'Subscription not found' });
 
     const sub = subs[0];
-    // Default to PLUS (Starter - 4,450 KES) when no plan is explicitly specified
-    const planToRenew = plan || 'PLUS';
-    const baseAmount = PLAN_PRICES[planToRenew] || PLAN_PRICES.PLUS;
-
-    // Calculate final amount and days
-    let finalAmount = baseAmount * months;
-    let daysToReward = months * 28; // Default 28 days per month
-
-    if (months === 6) {
-      daysToReward = 180;
-      finalAmount = Math.round(finalAmount * 0.95); // 5% discount
-    } else if (months === 12) {
-      daysToReward = 365;
-      finalAmount = Math.round(finalAmount * 0.85); // 15% discount
+    const agreedMonthlyRate = sub.customMonthlyPrice != null ? Number(sub.customMonthlyPrice) : 0;
+    if (!(agreedMonthlyRate > 0)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Your account uses tailored billing. Please submit your M-Pesa confirmation code or contact our team to complete renewal.'
+      });
     }
 
+    const requestedPlan = plan ? String(plan).toUpperCase() : null;
+    const currentPlan = ['PLUS', 'MAX'].includes(String(sub.planName || '').toUpperCase())
+      ? String(sub.planName).toUpperCase()
+      : 'MAX';
+    const planToRenew = requestedPlan && ['PLUS', 'MAX'].includes(requestedPlan) ? requestedPlan : currentPlan;
+
+    const { months: normMonths, daysToReward, finalAmount } = calculateSubscriptionCycle(agreedMonthlyRate, months);
     const reference = `SUB-REN-${tenantId.slice(-6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
 
-    const paymentId = ulid();
-    await db.query(`
-      INSERT INTO payment (id, tenantId, amount, phone, plan, status, reference, transactionType, createdAt, meta) 
-      VALUES (?, ?, ?, ?, ?, 2, ?, 'SUBSCRIPTION', NOW(), ?)
-    `, [paymentId, tenantId, finalAmount, phone, planToRenew, reference, JSON.stringify({ months, daysToReward })]);
+    const pushRes = await dispatchSubscriptionStkPush({
+      tenantId,
+      phone: targetPhone,
+      amount: finalAmount,
+      plan: planToRenew,
+      reference,
+      meta: { months: normMonths, daysToReward },
+      customerName: req.user.name,
+      initiatorName: req.user.name
+    });
 
-    const [tenants] = await db.query(`SELECT businessName FROM tenant WHERE id = ?`, [tenantId]);
-    const tenantName = tenants[0]?.businessName || 'Tenant';
-
-    const result = await initiateStkPush(
-      { phone, amount: finalAmount, reference },
-      null,
-      {
-        customerName: req.user.name,
-        initiatorName: req.user.name,
-        tenantName: tenantName,
-        tenantId: tenantId
+    return res.json({
+      success: true,
+      data: {
+        ...pushRes,
+        daysToReward,
+        message: `STK Push sent to ${pushRes.phone} for KES ${pushRes.amount.toLocaleString()}. Enter your PIN to complete!`
       }
-    );
-
-    if (result.CheckoutRequestID) {
-      await db.query(`UPDATE payment SET mpesaRequestId = ? WHERE id = ?`, [result.CheckoutRequestID, paymentId]);
-    }
-
-    return res.json({ success: true, data: { paymentId, message: 'STK Push sent to your phone, Enter your pin to complete the transaction' } });
+    });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, message: err.message });
   }
 };
 
 export const changePlan = async (req, res) => {
   const { tenantId } = req.user;
-  const { plan: newPlan, phone, months = 1 } = req.body;
+  const { plan: rawPlan, phone, months = 1 } = req.body;
+  const newPlan = String(rawPlan || '').toUpperCase();
+  const targetPhone = phone || req.user.phone;
 
-  if (!PLAN_PRICES[newPlan]) return res.status(400).json({ success: false, message: 'Invalid plan' });
+  if (!['PLUS', 'MAX'].includes(newPlan)) return res.status(400).json({ success: false, message: 'Invalid plan' });
+  if (!targetPhone) return res.status(400).json({ success: false, message: 'An M-Pesa phone number is required' });
 
   try {
     const limit = process.env.NODE_ENV === 'development' ? 50 : 5;
@@ -164,49 +249,42 @@ export const changePlan = async (req, res) => {
       return res.status(429).json({ success: false, message: `Too many payment attempts (${recentPayments[0].cnt}/${limit}). Please wait before trying again.` });
     }
 
-    const baseAmount = PLAN_PRICES[newPlan];
+    const [subs] = await db.query(`SELECT * FROM subscription WHERE tenantId = ? LIMIT 1`, [tenantId]);
+    const sub = subs[0];
+    const agreedMonthlyRate = sub?.customMonthlyPrice != null ? Number(sub.customMonthlyPrice) : 0;
+    const isSameAgreedTier = String(sub?.planName || '').toUpperCase() === newPlan;
 
-    // Calculate final amount and days
-    let finalAmount = baseAmount * months;
-    let daysToReward = months * 28;
-
-    if (months === 6) {
-      daysToReward = 180;
-      finalAmount = Math.round(finalAmount * 0.95); // 5% discount
-    } else if (months === 12) {
-      daysToReward = 365;
-      finalAmount = Math.round(finalAmount * 0.85); // 15% discount
+    if (!(agreedMonthlyRate > 0 && isSameAgreedTier)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Plan changes are tailored to your business scale. Contact our team or submit your M-Pesa confirmation code to switch immediately.'
+      });
     }
 
+    const { months: normMonths, daysToReward, finalAmount } = calculateSubscriptionCycle(agreedMonthlyRate, months);
     const reference = `SUB-UPG-${tenantId.slice(-6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
-    const paymentId = ulid();
 
-    await db.query(`
-      INSERT INTO payment (id, tenantId, amount, phone, plan, status, reference, transactionType, createdAt, meta) 
-      VALUES (?, ?, ?, ?, ?, 2, ?, 'SUBSCRIPTION', NOW(), ?)
-    `, [paymentId, tenantId, finalAmount, phone, newPlan, reference, JSON.stringify({ months, daysToReward })]);
+    const pushRes = await dispatchSubscriptionStkPush({
+      tenantId,
+      phone: targetPhone,
+      amount: finalAmount,
+      plan: newPlan,
+      reference,
+      meta: { months: normMonths, daysToReward },
+      customerName: req.user.name,
+      initiatorName: req.user.name
+    });
 
-    const [tenants] = await db.query(`SELECT businessName FROM tenant WHERE id = ?`, [tenantId]);
-    const tenantName = tenants[0]?.businessName || 'Tenant';
-
-    const result = await initiateStkPush(
-      { phone, amount: finalAmount, reference },
-      null,
-      {
-        customerName: req.user.name,
-        initiatorName: req.user.name,
-        tenantName: tenantName,
-        tenantId: tenantId
+    return res.json({
+      success: true,
+      data: {
+        ...pushRes,
+        daysToReward,
+        message: `STK Push sent to ${pushRes.phone} for KES ${pushRes.amount.toLocaleString()}.`
       }
-    );
-
-    if (result.CheckoutRequestID) {
-      await db.query(`UPDATE payment SET mpesaRequestId = ? WHERE id = ?`, [result.CheckoutRequestID, paymentId]);
-    }
-
-    return res.json({ success: true, data: { paymentId, message: 'Payment initiated for plan upgrade' } });
+    });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message });
+    return res.status(err.statusCode || 500).json({ success: false, message: err.message });
   }
 };
 
@@ -229,13 +307,13 @@ export const handlePaymentCallback = async (reference, transactionId, success, m
         const sub = subs[0];
 
         // Parse custom reward days from meta
-        let daysToReward = 28;
-        let monthsLabel = 'another 28 days';
+        let daysToReward = 30;
+        let monthsLabel = 'another 30 days';
         try {
           if (payment.meta) {
             const meta = typeof payment.meta === 'string' ? JSON.parse(payment.meta) : payment.meta;
             if (meta.daysToReward) {
-              daysToReward = meta.daysToReward;
+              daysToReward = Number(meta.daysToReward);
               monthsLabel = `${daysToReward} days`;
             }
           }
@@ -246,32 +324,32 @@ export const handlePaymentCallback = async (reference, transactionId, success, m
         const isNewPlan = sub.planName !== payment.plan;
         const actionLabel = isNewPlan ? 'Plan Change' : 'Subscription Renewal';
         const notificationTitle = isNewPlan ? 'Plan Activated!' : 'Subscription Renewed!';
-        const getPlanName = (p) => p === 'MAX' ? 'Business Pro' : p === 'PLUS' ? 'Growth' : 'Starter';
-        const displayPlanName = getPlanName(payment.plan);
+        const displayPlanName = getPlanDisplayName(payment.plan);
         const notificationMsg = isNewPlan
           ? `Your switch to the ${displayPlanName} plan was successful. ${daysToReward} service days added.`
           : `Your ${displayPlanName} subscription has been extended for ${monthsLabel}.`;
 
-        // Calculate New End Date
+        // Calculate New End Date (extends remaining active time)
         const currentEnd = sub.endDate ? new Date(sub.endDate) : new Date();
-        const baseDate = currentEnd > new Date() ? currentEnd : new Date(); // Add to current if not expired, else from now
+        const baseDate = currentEnd > new Date() ? currentEnd : new Date();
         const newEnd = new Date(baseDate);
         newEnd.setDate(newEnd.getDate() + daysToReward);
 
         await connection.query(`
           UPDATE subscription 
-          SET planName = ?, status = 0, endDate = ?, startDate = ? 
+          SET planName = ?, status = 0, isTrial = 0, endDate = ?, startDate = COALESCE(startDate, NOW()), updatedAt = NOW() 
           WHERE id = ?
-        `, [payment.plan, newEnd, new Date(), sub.id]);
+        `, [payment.plan, newEnd, sub.id]);
 
         // 3. UPDATE TENANT STATE (Clear trial flags)
         await connection.query(`UPDATE tenant SET isTrial = 0, updatedAt = NOW() WHERE id = ?`, [payment.tenantId]);
 
         // 4. ACTIVITY LOG
+        const channel = String(reference || '').startsWith('SUB-MAN-') ? 'Manual M-Pesa (Verified)' : 'M-Pesa';
         await connection.query(`
           INSERT INTO activitylog (id, tenantId, action, logName, details, createdAt) 
           VALUES (?, ?, ?, 'Billing', ?, NOW())
-        `, [ulid(), payment.tenantId, actionLabel, `${actionLabel} to ${payment.plan} via M-Pesa (${transactionId})`]);
+        `, [ulid(), payment.tenantId, actionLabel, `${actionLabel} to ${payment.plan} via ${channel} (${transactionId}) — +${daysToReward} days`]);
 
         // 5. SYSTEM NOTIFICATION
         await connection.query(`
@@ -286,12 +364,12 @@ export const handlePaymentCallback = async (reference, transactionId, success, m
 
         // 7. Notify Admins
         await createAdminNotification({
-          title: '💰 subscription Payment Received',
-          message: `${tenantName} paid KES ${payment.amount} for ${getPlanName(payment.plan)} plan.`,
+          title: '💰 Subscription Payment Confirmed',
+          message: `${tenantName} payment of KES ${Number(payment.amount || 0).toLocaleString()} for ${displayPlanName} (+${daysToReward} days) is settled.`,
           type: 'success'
         });
 
-        if (referredById && REFERRAL_BONUSES[payment.plan]) {
+        if (referredById && REFERRAL_BONUSES[payment.plan] && Number(payment.amount || 0) > 0) {
           const baseCommission = REFERRAL_BONUSES[payment.plan];
 
           // Anti-fraud: block self-referrals (same tenant, email, or normalized phone)
@@ -364,6 +442,64 @@ export const handlePaymentCallback = async (reference, transactionId, success, m
   }
 };
 
+const recentStkQueryTimestamps = new Map();
+
+export const resolveStkPaymentVerification = async (payment) => {
+  if (payment.status !== 2) return payment;
+
+  const checkoutRequestId = payment.mpesaRequestId;
+  if (!checkoutRequestId) {
+    return {
+      ...payment,
+      message: payment.reference?.startsWith('SUB-MAN-')
+        ? 'Manual payment is awaiting admin verification.'
+        : 'Payment is still awaiting confirmation.'
+    };
+  }
+
+  // Throttle repeated Daraja STK Query calls per checkoutRequestId (min 8s gap) to prevent 429 rate limits
+  const nowMs = Date.now();
+  const lastQueriedAt = recentStkQueryTimestamps.get(checkoutRequestId) || 0;
+  if (nowMs - lastQueriedAt < 8000) {
+    return {
+      ...payment,
+      message: 'Waiting for M-Pesa PIN confirmation…'
+    };
+  }
+  recentStkQueryTimestamps.set(checkoutRequestId, nowMs);
+
+  let result;
+  try {
+    result = await queryStkPush(checkoutRequestId);
+  } catch (queryErr) {
+    // Daraja STK query endpoint intermittently returns 429 or "Service is temporarily unavailable";
+    // treat as still pending instead of throwing HTTP 500 alerts.
+    console.warn(`[STK-QUERY] Transient query error for ${payment.id}:`, queryErr.message);
+    return {
+      ...payment,
+      transientQueryError: true,
+      message: 'Awaiting M-Pesa confirmation. Try again in a few seconds.'
+    };
+  }
+
+  const message = result.ResultDesc || (result.ResultCode == '0' ? 'Success' : 'Transaction pending');
+  const code = String(result.ResultCode || '');
+
+  if (code === '0') {
+    await handlePaymentCallback(payment.reference, checkoutRequestId, true, message);
+    return { ...payment, status: 0, message, result };
+  }
+
+  if (['1032', '1', '2001', '1037', '1019'].includes(code)) {
+    // 1032: Canceled, 1: Insufficient Balance, 2001: Wrong PIN, 1037: Timeout, 1019: Expired
+    const status = code === '1032' ? 3 : 1;
+    await db.query(`UPDATE payment SET status = ?, message = ?, updatedAt = NOW() WHERE id = ?`, [status, message, payment.id]);
+    return { ...payment, status, message, result };
+  }
+
+  return { ...payment, message, result };
+};
+
 export const verifyPayment = async (req, res) => {
   const { tenantId } = req.user;
   const { paymentId } = req.params;
@@ -372,27 +508,8 @@ export const verifyPayment = async (req, res) => {
     const [payments] = await db.query(`SELECT * FROM payment WHERE id = ? AND tenantId = ? LIMIT 1`, [paymentId, tenantId]);
     if (payments.length === 0) return res.status(404).json({ success: false, message: 'Payment not found' });
 
-    const payment = payments[0];
-    if (payment.status !== 2) return res.json({ success: true, data: payment });
-
-    const checkoutRequestId = payment.mpesaRequestId;
-    if (!checkoutRequestId) return res.status(400).json({ success: false, message: 'No mpesaRequestId found' });
-
-    const result = await queryStkPush(checkoutRequestId);
-    const message = result.ResultDesc || (result.ResultCode == '0' ? 'Success' : 'Failed');
-    const code = String(result.ResultCode);
-
-    if (code === '0') {
-      await handlePaymentCallback(payment.reference, checkoutRequestId, true, message);
-      return res.json({ success: true, data: { status: 0, message, result } });
-    } else if (['1032', '1', '2001', '1037', '1019'].includes(code)) {
-      // 1032: Canceled, 1: Insufficient Balance, 2001: Wrong PIN, 1037: Timeout, 1019: Expired
-      const status = code === '1032' ? 3 : 1;
-      await db.query(`UPDATE payment SET status = ?, message = ? WHERE id = ?`, [status, message, payment.id]);
-      return res.json({ success: true, data: { status, message, result } });
-    }
-
-    return res.json({ success: true, data: payment });
+    const data = await resolveStkPaymentVerification(payments[0]);
+    return res.json({ success: true, data });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
@@ -400,29 +517,42 @@ export const verifyPayment = async (req, res) => {
 
 export const submitManualPayment = async (req, res) => {
   const { tenantId } = req.user;
-  const { planName, mpesaCode, amount, phone } = req.body;
+  const { planName, mpesaCode, amount, phone, months = 1 } = req.body;
 
-  if (!mpesaCode || !planName) {
-    return res.status(400).json({ success: false, message: 'M-Pesa Transaction Code and Plan are required' });
+  const cleanedCode = String(mpesaCode || '').trim().toUpperCase();
+  const normalizedPlan = String(planName || '').toUpperCase();
+
+  if (!cleanedCode || cleanedCode.length < 6 || !['PLUS', 'MAX'].includes(normalizedPlan)) {
+    return res.status(400).json({ success: false, message: 'A valid M-Pesa Transaction Code and Plan are required' });
   }
 
   try {
-    const [existing] = await db.query(`SELECT id FROM payment WHERE mpesaReceipt = ? LIMIT 1`, [mpesaCode.toUpperCase()]);
+    const [existing] = await db.query(`SELECT id FROM payment WHERE mpesaReceipt = ? LIMIT 1`, [cleanedCode]);
     if (existing.length > 0) {
       return res.status(409).json({ success: false, message: 'This transaction code has already been submitted' });
     }
 
+    const [subs] = await db.query(`SELECT customMonthlyPrice FROM subscription WHERE tenantId = ? LIMIT 1`, [tenantId]);
+    const agreedMonthlyRate = subs[0]?.customMonthlyPrice != null ? Number(subs[0].customMonthlyPrice) : 0;
+    const { months: normMonths, daysToReward, finalAmount: computedAmount } = calculateSubscriptionCycle(agreedMonthlyRate, months);
+    const recordedAmount = Number(amount) > 0 ? Number(amount) : computedAmount;
+
     const reference = `SUB-MAN-${tenantId.slice(-6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
     const paymentId = ulid();
 
-    // 1. Record the manual payment as PENDING (status 2 or a new status for manual verification)
-    // Actually, for hlynk, we might want instant activation if it's a known valid code, 
-    // but usually, manual payments need admin approval. 
-    // For now, let's record it as status 2 (Awaiting Verification)
     await db.query(`
-      INSERT INTO payment (id, tenantId, amount, phone, plan, status, reference, transactionType, mpesaReceipt, message, createdAt) 
-      VALUES (?, ?, ?, ?, ?, 2, ?, 'SUBSCRIPTION', ?, 'Manual submission awaiting verification', NOW())
-    `, [paymentId, tenantId, amount || PLAN_PRICES[planName], phone || 'MANUAL', planName, reference, mpesaCode.toUpperCase()]);
+      INSERT INTO payment (id, tenantId, amount, phone, plan, status, reference, transactionType, mpesaReceipt, message, createdAt, meta) 
+      VALUES (?, ?, ?, ?, ?, 2, ?, 'SUBSCRIPTION', ?, 'Manual submission awaiting verification', NOW(), ?)
+    `, [
+      paymentId,
+      tenantId,
+      recordedAmount,
+      phone || req.user.phone || 'MANUAL',
+      normalizedPlan,
+      reference,
+      cleanedCode,
+      JSON.stringify({ months: normMonths, daysToReward, submittedBy: req.user.name, isManual: true })
+    ]);
 
     // Fetch tenant name for the admin notification
     const [tenantRows] = await db.query(`SELECT businessName FROM tenant WHERE id = ?`, [tenantId]);
@@ -431,14 +561,17 @@ export const submitManualPayment = async (req, res) => {
     // Notify Admins (DB + Push)
     await createAdminNotification({
       title: 'Manual Payment Submitted',
-      message: `${tenantName} submitted manual code ${mpesaCode} for ${planName} plan.`,
-      type: 'warning'
+      message: `${tenantName} submitted M-Pesa code ${cleanedCode}${recordedAmount > 0 ? ` (KES ${recordedAmount.toLocaleString()})` : ''} for ${getPlanDisplayName(normalizedPlan)} (+${daysToReward} days).`,
+      type: 'warning',
+      relatedTenantId: tenantId,
+      data: { url: '/admin/subscriptions' }
     });
 
     return res.json({
       success: true,
       data: {
         paymentId,
+        daysToReward,
         message: 'Transaction code submitted! Our team will verify and activate your plan shortly.'
       }
     });

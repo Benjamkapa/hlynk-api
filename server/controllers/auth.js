@@ -105,7 +105,7 @@ export const googleAuth = async (req, res) => {
     const [userRows] = await db.query(`
       SELECT u.*, t.isActive as tenantIsActive, t.slug as tenantSlug, t.businessName, t.businessType, t.activeModules, t.referralCode,
              p.category, p.operationalSettings, p.photoUrl as providerPhotoUrl,
-             s.planName, s.status, s.trialEndDate, s.endDate
+             s.planName, s.status, s.trialEndDate, s.endDate, s.customMonthlyPrice, s.billingNote
       FROM user u
       JOIN tenant t ON u.tenantId = t.id
       LEFT JOIN provider p ON p.tenantId = t.id
@@ -423,7 +423,9 @@ export const googleAuth = async (req, res) => {
             planName: user.planName,
             status: user.status,
             trialEndDate: user.trialEndDate,
-            endDate: user.endDate
+            endDate: user.endDate,
+            customMonthlyPrice: user.customMonthlyPrice != null ? Number(user.customMonthlyPrice) : null,
+            billingNote: user.billingNote || null
           },
           permissions: typeof user.permissions === 'string' ? JSON.parse(user.permissions) : user.permissions || []
         } 
@@ -454,7 +456,7 @@ export const me = async (req, res) => {
         u.id, u.name, u.phone, u.email, u.role, u.photoUrl, u.permissions,
         t.id as tenantId, t.slug as tenantSlug, t.businessName, t.businessType, t.activeModules, t.referralCode,
         p.category, p.operationalSettings, p.photoUrl as providerPhotoUrl,
-        s.planName, s.status, s.trialEndDate, s.endDate,
+        s.planName, s.status, s.trialEndDate, s.endDate, s.customMonthlyPrice, s.billingNote,
         (SELECT COUNT(*) FROM payment WHERE tenantId = t.id AND isRented = 1 LIMIT 1) as isRented
       FROM user u
       JOIN tenant t ON u.tenantId = t.id
@@ -512,7 +514,9 @@ export const me = async (req, res) => {
           planName: user.planName,
           status: user.status,
           trialEndDate: user.trialEndDate,
-          endDate: user.endDate
+          endDate: user.endDate,
+          customMonthlyPrice: user.customMonthlyPrice != null ? Number(user.customMonthlyPrice) : null,
+          billingNote: user.billingNote || null
         },
         permissions: typeof user.permissions === 'string' ? JSON.parse(user.permissions) : user.permissions || []
       }

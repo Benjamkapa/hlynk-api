@@ -210,7 +210,18 @@ export async function queryStkPush(checkoutRequestId) {
     });
     return res.data;
   } catch (error) {
-    throw new Error(error.response?.data?.errorMessage || 'Failed to query STK Push status.');
+    const data = error.response?.data || {};
+    const msg = data.errorMessage || data.ResultDesc || error.message || 'Failed to query STK Push status.';
+    const code = String(data.errorCode || data.ResultCode || '');
+
+    // Daraja returns 500.001.1001 ("The transaction is being processed") while awaiting PIN entry
+    if (code === '500.001.1001' || msg.toLowerCase().includes('being processed')) {
+      return { ResultCode: 'PENDING', ResultDesc: 'Transaction is still being processed on M-Pesa.' };
+    }
+
+    const upstreamErr = new Error(msg);
+    upstreamErr.isUpstreamTransient = true;
+    throw upstreamErr;
   }
 }
 export async function initiateB2C(b2cParams) {

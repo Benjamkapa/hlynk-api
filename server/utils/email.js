@@ -191,7 +191,7 @@ const renderEmailLayout = ({ title, preheader = '', bodyHtml, ctaText, ctaUrl, f
                 <!-- Sign-off -->
                 <tr>
                   <td class="px" style="padding:22px 40px 40px 40px; font-family:${SANS}; font-size:14px; line-height:22px; color:${C.ink};">
-                    The hlynk Team
+                    — The hlynk Team
                   </td>
                 </tr>
 

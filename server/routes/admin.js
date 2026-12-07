@@ -3,7 +3,12 @@ import {
   getSystemStats, 
   listTenants, 
   getSystemHealth, 
-  getSubscriptions, 
+  getSubscriptions,
+  getPendingSubscriptionPayments,
+  approveSubscriptionPayment,
+  rejectSubscriptionPayment,
+  sendSubscriptionStkPrompt,
+  verifyAdminSubscriptionPayment,
   impersonateUser,
   getUsers,
   deleteUser,
@@ -75,6 +80,11 @@ router.put('/tenants/:id/payout-account', updateTenantPayoutAccount);
 
 router.get('/health', getSystemHealth);
 router.get('/subscriptions', getSubscriptions);
+router.get('/subscriptions/pending-payments', getPendingSubscriptionPayments);
+router.post('/subscriptions/payments/:paymentId/approve', approveSubscriptionPayment);
+router.post('/subscriptions/payments/:paymentId/reject', rejectSubscriptionPayment);
+router.get('/subscriptions/payments/:paymentId/verify', verifyAdminSubscriptionPayment);
+router.post('/tenants/:id/stk-prompt', sendSubscriptionStkPrompt);
 router.get('/activity', getActivityLogs);
 router.post('/tickets/resolve-all', resolveAllTickets);
 router.get('/settings', getSettings);

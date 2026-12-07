@@ -4,6 +4,14 @@ import { minioClient, bucketName } from '../utils/storage.js';
 import { initiateB2C } from '../utils/mpesa.js';
 import { validateKenyanPhone } from '../utils/phone.js';
 import { sendPushToTenant, createNotification, createAdminNotification } from './notifications.js';
+import {
+  handlePaymentCallback,
+  getPlanDisplayName,
+  dispatchSubscriptionStkPush,
+  resolveStkPaymentVerification,
+  REFERRAL_BONUSES,
+  SECOND_RENEWAL_BONUSES
+} from './subscriptions.js';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { ulid } from 'ulid';
@@ -61,7 +69,7 @@ export const getSystemStats = async (req, res) => {
     const [pendingPayouts] = await db.query(`SELECT SUM(amount) as total FROM payout WHERE status = 'PENDING'`);
 
     const [newProvidersToday] = await db.query(`SELECT COUNT(*) as total FROM tenant WHERE DATE(createdAt) = CURDATE()`);
-    const [expiringSoonRes] = await db.query(`SELECT COUNT(*) as total FROM subscription WHERE status = 0 AND endDate BETWEEN NOW() AND DATE_ADD(NOW(), INTERVAL 7 DAY)`);
+    const [expiringSoonRes] = await db.query(`SELECT COUNT(*) as total FROM subscription WHERE status = 0 AND endDate BETWEEN NOW() AND DATE_ADD(NOW(), INTERVAL 14 DAY)`);
 
     // Check if any payout is "old" (more than 7 days)
     const [overduePayouts] = await db.query(`SELECT COUNT(*) as cnt FROM payout WHERE status = 'PENDING' AND createdAt <= DATE_SUB(NOW(), INTERVAL 7 DAY)`);
@@ -425,6 +433,10 @@ export const getSubscriptions = async (req, res) => {
   const offset = (Number(page) - 1) * Number(limit);
 
   try {
+    // Keep expired paid & trial statuses synced before listing
+    await db.query(`UPDATE subscription SET status = 1, updatedAt = NOW() WHERE status = 0 AND endDate IS NOT NULL AND endDate < NOW()`).catch(() => {});
+    await db.query(`UPDATE subscription SET status = 1, updatedAt = NOW() WHERE status = 2 AND trialEndDate < NOW()`).catch(() => {});
+
     let query = `
         SELECT 
           s.*, 
@@ -468,16 +480,30 @@ export const getSubscriptions = async (req, res) => {
 
     const [items] = await db.query(query, queryParams);
 
+    const nowMs = Date.now();
     // Format for frontend
-    const formattedItems = items.map(i => ({
-      id: i.id,
-      tenantId: i.tenantId,
-      planName: i.planName,
-      status: i.status === 0 ? 'ACTIVE' : i.status === 2 ? 'TRIAL' : 'EXPIRED',
-      endDate: i.endDate,
-      trialEndDate: i.trialEndDate,
-      tenant: { businessName: i.businessName, slug: i.slug, email: i.email, phone: i.phone }
-    }));
+    const formattedItems = items.map(i => {
+      const mappedStatus = i.status === 0 ? 'ACTIVE' : i.status === 2 ? 'TRIAL' : 'EXPIRED';
+      const relevantEnd = mappedStatus === 'TRIAL' ? i.trialEndDate : i.endDate;
+      const daysRemaining = relevantEnd
+        ? Math.ceil((new Date(relevantEnd).getTime() - nowMs) / (1000 * 60 * 60 * 24))
+        : null;
+
+      return {
+        id: i.id,
+        tenantId: i.tenantId,
+        planName: i.planName,
+        status: mappedStatus,
+        startDate: i.startDate,
+        endDate: i.endDate,
+        trialEndDate: i.trialEndDate,
+        isTrial: Boolean(i.isTrial),
+        daysRemaining,
+        customMonthlyPrice: i.customMonthlyPrice != null ? Number(i.customMonthlyPrice) : null,
+        billingNote: i.billingNote || null,
+        tenant: { businessName: i.businessName, slug: i.slug, email: i.email, phone: i.phone }
+      };
+    });
 
     let countQuery = `
       SELECT COUNT(DISTINCT s.id) as total 
@@ -1047,51 +1073,177 @@ export const getUserFinancialValue = async (req, res) => {
 
 export const upgradePlan = async (req, res) => {
   const { id } = req.params; // tenantId
-  const plan = req.body.planName || req.body.plan || 'MAX';
-  const planName = plan.toUpperCase();
+  const rawPlan = req.body.planName || req.body.plan || 'MAX';
+  const planName = String(rawPlan).toUpperCase();
+  const {
+    days,
+    extraDays,
+    exactEndDate,
+    mode = 'KEEP_OR_30',
+    customMonthlyPrice,
+    billingNote,
+    recordPayment,
+    reason
+  } = req.body;
 
   try {
-    const [sub] = await db.query(`SELECT * FROM subscription WHERE tenantId = ? LIMIT 1`, [id]);
-    if (sub.length === 0) {
+    const [subs] = await db.query(`SELECT * FROM subscription WHERE tenantId = ? LIMIT 1`, [id]);
+    if (subs.length === 0) {
       return res.status(404).json({ success: false, message: 'Subscription not found for this tenant' });
     }
 
-    const getPlanName = (p) => p === 'MAX' ? 'Business Pro' : p === 'PLUS' ? 'Growth' : 'Starter';
-    const displayPlan = getPlanName(planName);
-
-    // If existing subscription has expired or has no valid end date, ensure it has at least 30 days active
+    const sub = subs[0];
     const now = new Date();
-    const existingEnd = sub[0].endDate ? new Date(sub[0].endDate) : null;
-    let newEndDate = existingEnd && existingEnd > now ? existingEnd : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    const numDaysInput = days !== undefined ? days : extraDays;
+    const requestedDays = numDaysInput !== undefined && numDaysInput !== null && numDaysInput !== '' ? Number(numDaysInput) : null;
 
-    // Force switch to active status with new plan
-    await db.query(`
-      UPDATE subscription 
-      SET planName = ?, status = 0, endDate = ?, updatedAt = NOW()
-      WHERE tenantId = ?
-    `, [planName, newEndDate, id]);
+    if (requestedDays !== null && isNaN(requestedDays)) {
+      return res.status(400).json({ success: false, message: 'Valid number of days required' });
+    }
 
-    await db.query(`UPDATE tenant SET isTrial = 0, updatedAt = NOW() WHERE id = ?`, [id]);
+    const isTrialMode = planName === 'TRIAL' || mode === 'TRIAL';
+    const targetPlan = isTrialMode
+      ? (['PLUS', 'MAX'].includes(String(sub.planName || '').toUpperCase()) ? String(sub.planName).toUpperCase() : 'MAX')
+      : (['PLUS', 'MAX', 'LITE'].includes(planName) ? planName : 'MAX');
 
-    // Notify Tenant (DB + Push)
+    let newEndDate;
+    if (exactEndDate) {
+      const parsedEnd = new Date(exactEndDate);
+      if (isNaN(parsedEnd.getTime())) {
+        return res.status(400).json({ success: false, message: 'Invalid expiry date' });
+      }
+      parsedEnd.setHours(23, 59, 59, 999);
+      newEndDate = parsedEnd;
+    } else if (requestedDays !== null) {
+      const currentActiveEnd = isTrialMode
+        ? (sub.trialEndDate ? new Date(sub.trialEndDate) : null)
+        : (sub.endDate ? new Date(sub.endDate) : null);
+      const baseDate = mode === 'SET_FROM_TODAY'
+        ? now
+        : (currentActiveEnd && !isNaN(currentActiveEnd.getTime()) && currentActiveEnd > now ? currentActiveEnd : now);
+      newEndDate = new Date(baseDate);
+      newEndDate.setDate(newEndDate.getDate() + requestedDays);
+    } else {
+      const existingEnd = sub.endDate ? new Date(sub.endDate) : null;
+      newEndDate = existingEnd && existingEnd > now ? existingEnd : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+    }
+
+    const newStatus = isTrialMode ? (newEndDate > now ? 2 : 1) : (newEndDate > now ? 0 : 1);
+    const displayPlan = isTrialMode ? 'Free Trial' : getPlanDisplayName(targetPlan);
+
+    const updateFields = ['planName = ?', 'status = ?', 'updatedAt = NOW()'];
+    const updateParams = [targetPlan, newStatus];
+
+    if (isTrialMode) {
+      updateFields.push('isTrial = 1', 'trialEndDate = ?', 'endDate = NULL');
+      updateParams.push(newEndDate);
+    } else {
+      updateFields.push('isTrial = 0', 'endDate = ?', 'startDate = COALESCE(startDate, NOW())');
+      updateParams.push(newEndDate);
+    }
+
+    if (customMonthlyPrice !== undefined) {
+      const cleanRate = customMonthlyPrice === null || customMonthlyPrice === '' ? null : Number(customMonthlyPrice);
+      if (cleanRate !== null && (isNaN(cleanRate) || cleanRate < 0)) {
+        return res.status(400).json({ success: false, message: 'Custom monthly rate must be zero or positive' });
+      }
+      updateFields.push('customMonthlyPrice = ?');
+      updateParams.push(cleanRate && cleanRate > 0 ? cleanRate : null);
+    }
+
+    if (billingNote !== undefined) {
+      updateFields.push('billingNote = ?');
+      updateParams.push(billingNote ? String(billingNote).trim().slice(0, 255) : null);
+    }
+
+    updateParams.push(id);
+    await db.query(`UPDATE subscription SET ${updateFields.join(', ')} WHERE tenantId = ?`, updateParams);
+
+    if (isTrialMode) {
+      await db.query(`UPDATE tenant SET isTrial = 1, updatedAt = NOW() WHERE id = ?`, [id]);
+    } else if (newStatus === 0) {
+      await db.query(`UPDATE tenant SET isTrial = 0, updatedAt = NOW() WHERE id = ?`, [id]);
+    }
+
+    // Optionally record an offline / agreed payment alongside activation
+    let paymentId = null;
+    if (recordPayment && Number(recordPayment.amount) > 0 && !isTrialMode) {
+      const paidAmount = Number(recordPayment.amount);
+      const receipt = String(recordPayment.receipt || `ADM-${Date.now().toString().slice(-6)}`).trim().toUpperCase();
+      const methodLabel = String(recordPayment.method || 'Direct').trim();
+      const ref = `SUB-ADM-${id.slice(-6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+      paymentId = ulid();
+      const rewardDays = requestedDays && requestedDays > 0 ? requestedDays : 30;
+
+      await db.query(`
+        INSERT INTO payment (id, tenantId, amount, phone, plan, status, reference, mpesaReceipt, transactionType, message, createdAt, meta)
+        VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'SUBSCRIPTION', ?, NOW(), ?)
+      `, [
+        paymentId,
+        id,
+        paidAmount,
+        recordPayment.phone || methodLabel.toUpperCase(),
+        targetPlan,
+        ref,
+        receipt,
+        `Recorded by Admin (${methodLabel})`,
+        JSON.stringify({ daysToReward: rewardDays, recordedBy: req.user?.userId || 'admin', method: methodLabel })
+      ]);
+
+      // Credit referral commission if applicable
+      const [tenantRows] = await db.query(`SELECT businessName, referredById FROM tenant WHERE id = ?`, [id]);
+      const referredById = tenantRows[0]?.referredById;
+      const businessName = tenantRows[0]?.businessName || 'Tenant';
+      if (referredById && REFERRAL_BONUSES[targetPlan]) {
+        const [refOwners] = await db.query(`SELECT id, tenantId FROM user WHERE id = ? OR tenantId = ? LIMIT 1`, [referredById, referredById]);
+        if (refOwners[0] && refOwners[0].tenantId !== id) {
+          const [priorRows] = await db.query(`SELECT COUNT(*) as cnt FROM payout WHERE tenantId = ? AND type = 'REFERRAL'`, [id]);
+          const isSecond = Number(priorRows[0]?.cnt || 0) === 1;
+          const totalPayout = REFERRAL_BONUSES[targetPlan] + (isSecond ? (SECOND_RENEWAL_BONUSES[targetPlan] || 0) : 0);
+          await db.query(`
+            INSERT INTO payout (id, tenantId, amount, status, type, refereeId, sourceId, message, createdAt)
+            VALUES (?, ?, ?, 'PENDING', 'REFERRAL', ?, ?, ?, NOW())
+          `, [ulid(), id, totalPayout, referredById, paymentId, `Referral commission for ${displayPlan} (${businessName})`]);
+        }
+      }
+    }
+
+    const notifTitle = isTrialMode ? '⏳ Trial Extended!' : '🎉 Package Updated!';
+    const notifMsg = isTrialMode
+      ? `Your hlynk trial is active through ${newEndDate.toDateString()}.${reason ? ` ${reason}` : ''}`
+      : `Your ${displayPlan} package is active through ${newEndDate.toDateString()}.${reason ? ` ${reason}` : ''}`;
+
     await createNotification({
       tenantId: id,
-      title: '🎉 Subscription Upgraded!',
-      message: `Your account has been upgraded to the ${displayPlan} plan by hlynk Support. Enjoy your new features!`,
+      title: notifTitle,
+      message: notifMsg,
       type: 'success',
       data: { url: '/dashboard/subscription' }
     });
 
-    // Log Action
     await db.query(`
       INSERT INTO activitylog (id, tenantId, userId, action, logName, details, createdAt) 
-      VALUES (?, ?, ?, 'Plan Upgrade', 'Billing', ?, NOW())
-    `, [ulid(), id, req.user?.userId || 'system', `Upgraded to ${planName} (${displayPlan})`]);
+      VALUES (?, ?, ?, 'Package Activated', 'Billing', ?, NOW())
+    `, [
+      ulid(),
+      id,
+      req.user?.userId || 'system',
+      `${isTrialMode ? 'Trial' : targetPlan} set until ${newEndDate.toISOString()}${paymentId ? ` (Payment ${Number(recordPayment.amount)} recorded)` : ''}${reason ? ` — ${reason}` : ''}`
+    ]);
 
-    return res.json({ success: true, message: 'Subscription upgraded', planName, endDate: newEndDate });
+    return res.json({
+      success: true,
+      message: `${displayPlan} active through ${newEndDate.toDateString()}`,
+      data: {
+        planName: targetPlan,
+        status: newStatus,
+        endDate: newEndDate,
+        paymentId
+      }
+    });
   } catch (err) {
     console.error('Upgrade Plan Error:', err);
-    return res.status(500).json({ success: false, message: err.message || 'Failed to upgrade plan' });
+    return res.status(500).json({ success: false, message: err.message || 'Failed to update subscription' });
   }
 };
 
@@ -1150,69 +1302,271 @@ export const activateTenant = async (req, res) => {
 };
 
 export const extendSubscriptionDays = async (req, res) => {
-  const { id } = req.params; // tenantId
-  const { days, extraDays, reason, plan, planName } = req.body;
-  const numDays = days !== undefined ? days : extraDays;
+  // Delegate to upgradePlan which cleanly supports days, exactEndDate, mode, customMonthlyPrice, trial/paid & optional payment recording
+  return upgradePlan(req, res);
+};
 
-  if (numDays === undefined || isNaN(Number(numDays))) {
-    return res.status(400).json({ success: false, message: 'Valid number of days required' });
+export const getPendingSubscriptionPayments = async (req, res) => {
+  try {
+    const [rows] = await db.query(`
+      SELECT
+        p.id, p.tenantId, p.amount, p.phone, p.plan, p.mpesaReceipt, p.reference, p.message, p.createdAt, p.meta,
+        t.businessName, t.slug,
+        ANY_VALUE(u.name) as ownerName,
+        ANY_VALUE(u.phone) as ownerPhone,
+        ANY_VALUE(u.email) as ownerEmail,
+        ANY_VALUE(s.planName) as currentPlan,
+        ANY_VALUE(s.status) as subStatus,
+        ANY_VALUE(s.endDate) as currentEndDate,
+        ANY_VALUE(s.customMonthlyPrice) as customMonthlyPrice
+      FROM payment p
+      JOIN tenant t ON p.tenantId = t.id
+      LEFT JOIN user u ON u.tenantId = t.id AND u.role = 'PROVIDER'
+      LEFT JOIN subscription s ON s.tenantId = t.id
+      WHERE p.transactionType = 'SUBSCRIPTION' AND p.status = 2
+      GROUP BY p.id
+      ORDER BY p.createdAt DESC
+    `);
+
+    const formatted = rows.map(r => {
+      let meta = {};
+      try {
+        meta = typeof r.meta === 'string' ? JSON.parse(r.meta) : (r.meta || {});
+      } catch (_) {}
+      return {
+        ...r,
+        amount: Number(r.amount || 0),
+        customMonthlyPrice: r.customMonthlyPrice != null ? Number(r.customMonthlyPrice) : null,
+        daysToReward: Number(meta.daysToReward || 30),
+        months: Number(meta.months || 1),
+        isManual: Boolean(meta.isManual || String(r.reference || '').startsWith('SUB-MAN-'))
+      };
+    });
+
+    return res.json({ success: true, data: formatted });
+  } catch (err) {
+    console.error('[PENDING-SUB-PAYMENTS] Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load pending subscription payments' });
   }
+};
 
-  const daysNum = Number(numDays);
+export const approveSubscriptionPayment = async (req, res) => {
+  const { paymentId } = req.params;
+  const { plan, days, amount, customMonthlyPrice, billingNote } = req.body;
+
+  try {
+    const [payments] = await db.query(
+      `SELECT * FROM payment WHERE id = ? AND transactionType = 'SUBSCRIPTION' LIMIT 1`,
+      [paymentId]
+    );
+    if (payments.length === 0) {
+      return res.status(404).json({ success: false, message: 'Subscription payment not found' });
+    }
+
+    const payment = payments[0];
+    if (payment.status !== 2) {
+      return res.status(400).json({ success: false, message: 'Only pending payments can be approved' });
+    }
+
+    let meta = {};
+    try {
+      meta = typeof payment.meta === 'string' ? JSON.parse(payment.meta) : (payment.meta || {});
+    } catch (_) {}
+
+    const finalPlan = plan && ['PLUS', 'MAX'].includes(String(plan).toUpperCase())
+      ? String(plan).toUpperCase()
+      : payment.plan;
+    const finalDays = days && Number(days) > 0 ? Number(days) : Number(meta.daysToReward || 30);
+    const finalAmount = amount !== undefined && amount !== '' && !isNaN(Number(amount))
+      ? Number(amount)
+      : Number(payment.amount || 0);
+
+    meta.daysToReward = finalDays;
+    meta.approvedBy = req.user?.userId || 'admin';
+
+    await db.query(
+      `UPDATE payment SET plan = ?, amount = ?, meta = ?, updatedAt = NOW() WHERE id = ?`,
+      [finalPlan, finalAmount, JSON.stringify(meta), paymentId]
+    );
+
+    if (customMonthlyPrice !== undefined || billingNote !== undefined) {
+      const subUpdates = [];
+      const subParams = [];
+      if (customMonthlyPrice !== undefined) {
+        const rate = customMonthlyPrice === null || customMonthlyPrice === '' ? null : Number(customMonthlyPrice);
+        subUpdates.push('customMonthlyPrice = ?');
+        subParams.push(rate && rate > 0 ? rate : null);
+      }
+      if (billingNote !== undefined) {
+        subUpdates.push('billingNote = ?');
+        subParams.push(billingNote ? String(billingNote).trim().slice(0, 255) : null);
+      }
+      if (subUpdates.length > 0) {
+        subParams.push(payment.tenantId);
+        await db.query(`UPDATE subscription SET ${subUpdates.join(', ')}, updatedAt = NOW() WHERE tenantId = ?`, subParams);
+      }
+    }
+
+    await handlePaymentCallback(
+      payment.reference,
+      payment.mpesaReceipt || `ADMIN-${Date.now().toString().slice(-6)}`,
+      true,
+      'Verified & activated by Admin'
+    );
+
+    return res.json({
+      success: true,
+      message: `Payment verified and ${getPlanDisplayName(finalPlan)} extended by ${finalDays} days`
+    });
+  } catch (err) {
+    console.error('[APPROVE-SUB-PAYMENT] Error:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Failed to approve payment' });
+  }
+};
+
+export const rejectSubscriptionPayment = async (req, res) => {
+  const { paymentId } = req.params;
+  const { reason } = req.body;
+
+  try {
+    const [payments] = await db.query(
+      `SELECT * FROM payment WHERE id = ? AND transactionType = 'SUBSCRIPTION' LIMIT 1`,
+      [paymentId]
+    );
+    if (payments.length === 0) {
+      return res.status(404).json({ success: false, message: 'Subscription payment not found' });
+    }
+    const payment = payments[0];
+    if (payment.status !== 2) {
+      return res.status(400).json({ success: false, message: 'Only pending payments can be rejected' });
+    }
+
+    const rejectMsg = String(reason || 'Transaction code could not be confirmed. Please check and resubmit or contact support.').trim();
+    await db.query(`UPDATE payment SET status = 1, message = ?, updatedAt = NOW() WHERE id = ?`, [rejectMsg, paymentId]);
+
+    await createNotification({
+      tenantId: payment.tenantId,
+      title: '⚠️ Payment Verification Declined',
+      message: rejectMsg,
+      type: 'warning',
+      data: { url: '/dashboard/subscription?tab=history' }
+    });
+
+    await db.query(`
+      INSERT INTO activitylog (id, tenantId, userId, action, logName, details, createdAt)
+      VALUES (?, ?, ?, 'Payment Rejected', 'Billing', ?, NOW())
+    `, [ulid(), payment.tenantId, req.user?.userId || 'system', `Declined receipt ${payment.mpesaReceipt || payment.reference}: ${rejectMsg}`]);
+
+    return res.json({ success: true, message: 'Pending payment declined' });
+  } catch (err) {
+    console.error('[REJECT-SUB-PAYMENT] Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to reject payment' });
+  }
+};
+
+export const sendSubscriptionStkPrompt = async (req, res) => {
+  const { id } = req.params; // tenantId
+  const { phone, amount, plan, days = 30, saveAgreedRate = false, billingNote } = req.body;
 
   try {
     const [subs] = await db.query(`SELECT * FROM subscription WHERE tenantId = ? LIMIT 1`, [id]);
     if (subs.length === 0) {
-      return res.status(404).json({ success: false, message: 'Subscription not found' });
+      return res.status(404).json({ success: false, message: 'Subscription not found for this business' });
     }
-
     const sub = subs[0];
-    const now = new Date();
 
-    // Check existing expiry (prefer endDate, fallback to trialEndDate, fallback to now)
-    const existingEnd = sub.endDate ? new Date(sub.endDate) : (sub.trialEndDate ? new Date(sub.trialEndDate) : null);
-    const baseDate = (existingEnd && !isNaN(existingEnd.getTime()) && existingEnd > now) ? existingEnd : now;
-    const newEnd = new Date(baseDate);
-    newEnd.setDate(newEnd.getDate() + daysNum);
-
-    const newStatus = newEnd > now ? 0 : 1; // 0 = ACTIVE
-    const targetPlan = (plan || planName || sub.planName || 'MAX').toUpperCase();
-
-    await db.query(
-      `UPDATE subscription SET planName = ?, endDate = ?, status = ?, updatedAt = NOW() WHERE tenantId = ?`,
-      [targetPlan, newEnd, newStatus, id]
+    const [ownerRows] = await db.query(
+      `SELECT name, phone FROM user WHERE tenantId = ? AND role = 'PROVIDER' ORDER BY createdAt ASC LIMIT 1`,
+      [id]
     );
+    const [provRows] = await db.query(
+      `SELECT phone, businessName FROM provider WHERE tenantId = ? LIMIT 1`,
+      [id]
+    );
+    const [tenantRows] = await db.query(`SELECT businessName FROM tenant WHERE id = ? LIMIT 1`, [id]);
 
-    if (newStatus === 0) {
-      await db.query(`UPDATE tenant SET isTrial = 0, updatedAt = NOW() WHERE id = ?`, [id]);
+    const targetPhone = phone || ownerRows[0]?.phone || provRows[0]?.phone;
+    if (!targetPhone) {
+      return res.status(400).json({ success: false, message: 'No associated phone number found for this business. Please enter a phone number.' });
     }
 
-    const direction = daysNum > 0 ? 'extended' : 'reduced';
-    const absDays = Math.abs(daysNum);
-    const reasonNote = reason ? ` Reason: ${reason}` : '';
-    const notifMsg = daysNum > 0
-      ? `Your subscription has been extended by ${absDays} day${absDays !== 1 ? 's' : ''} by hlynk Support.${reasonNote} New expiry: ${newEnd.toDateString()}.`
-      : `Your subscription has been adjusted by ${absDays} day${absDays !== 1 ? 's' : ''}.${reasonNote} New expiry: ${newEnd.toDateString()}.`;
+    const daysNum = Math.max(1, Number(days) || 30);
+    const agreedRate = sub.customMonthlyPrice != null ? Number(sub.customMonthlyPrice) : 0;
+    const explicitAmount = amount !== undefined && amount !== '' ? Number(amount) : 0;
+    const finalAmount = explicitAmount > 0 ? explicitAmount : agreedRate;
 
-    // Notify Tenant
-    await createNotification({
+    if (!(finalAmount > 0)) {
+      return res.status(400).json({ success: false, message: 'Please enter the agreed payment amount (KES) to send an STK prompt.' });
+    }
+
+    const targetPlan = plan && ['PLUS', 'MAX'].includes(String(plan).toUpperCase())
+      ? String(plan).toUpperCase()
+      : (['PLUS', 'MAX'].includes(String(sub.planName || '').toUpperCase()) ? String(sub.planName).toUpperCase() : 'MAX');
+
+    // Optionally save/update custom monthly rate on the subscription before prompting
+    if (saveAgreedRate && finalAmount > 0) {
+      const monthlyRate = daysNum >= 360
+        ? Math.round(finalAmount / 12)
+        : daysNum >= 175
+          ? Math.round(finalAmount / 6)
+          : finalAmount;
+      await db.query(
+        `UPDATE subscription SET customMonthlyPrice = ?, billingNote = COALESCE(?, billingNote), updatedAt = NOW() WHERE tenantId = ?`,
+        [monthlyRate, billingNote ? String(billingNote).trim().slice(0, 255) : null, id]
+      );
+    }
+
+    const reference = `SUB-ADMSTK-${id.slice(-6).toUpperCase()}-${Date.now().toString().slice(-4)}`;
+    const businessName = tenantRows[0]?.businessName || provRows[0]?.businessName || 'Business';
+
+    const pushRes = await dispatchSubscriptionStkPush({
       tenantId: id,
-      title: daysNum > 0 ? `⏳ ${absDays} Days Added to Your Account!` : `📅 Subscription Days Adjusted`,
-      message: notifMsg,
-      type: 'success',
-      data: { url: '/dashboard/subscription' }
+      phone: targetPhone,
+      amount: finalAmount,
+      plan: targetPlan,
+      reference,
+      meta: { daysToReward: daysNum, initiatedByAdmin: req.user?.userId || 'admin' },
+      customerName: ownerRows[0]?.name || businessName,
+      initiatorName: req.user?.name || 'hlynk Admin'
     });
 
-    // Activity log
     await db.query(`
       INSERT INTO activitylog (id, tenantId, userId, action, logName, details, createdAt)
-      VALUES (?, ?, ?, 'Subscription Days Adjusted', 'Billing', ?, NOW())
-    `, [ulid(), id, req.user?.userId || 'system', `${direction} by ${absDays} days via admin. New endDate: ${newEnd.toISOString()}. Plan: ${targetPlan}. ${reason || ''}`.trim()]);
+      VALUES (?, ?, ?, 'STK Prompt Sent', 'Billing', ?, NOW())
+    `, [ulid(), id, req.user?.userId || 'system', `Sent M-Pesa STK prompt of KES ${pushRes.amount} to ${pushRes.phone} for ${targetPlan} (+${daysNum} days)`]);
 
-    return res.json({ success: true, message: `Subscription ${direction} by ${absDays} days. New expiry: ${newEnd.toDateString()}`, data: { newEnd, plan: targetPlan, status: newStatus } });
+    return res.json({
+      success: true,
+      message: `M-Pesa STK prompt for KES ${pushRes.amount.toLocaleString()} sent to ${pushRes.phone}`,
+      data: {
+        ...pushRes,
+        plan: targetPlan,
+        daysToReward: daysNum,
+        businessName
+      }
+    });
   } catch (err) {
-    console.error('[EXTEND-DAYS] Error:', err);
-    return res.status(500).json({ success: false, message: err.message || 'Failed to extend subscription' });
+    console.error('[ADMIN-STK-PROMPT] Error:', err);
+    return res.status(err.statusCode || 500).json({ success: false, message: err.message || 'Failed to send STK prompt' });
+  }
+};
+
+export const verifyAdminSubscriptionPayment = async (req, res) => {
+  const { paymentId } = req.params;
+
+  try {
+    const [payments] = await db.query(
+      `SELECT * FROM payment WHERE id = ? AND transactionType = 'SUBSCRIPTION' LIMIT 1`,
+      [paymentId]
+    );
+    if (payments.length === 0) {
+      return res.status(404).json({ success: false, message: 'Payment not found' });
+    }
+
+    const data = await resolveStkPaymentVerification(payments[0]);
+    return res.json({ success: true, data });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Verification failed' });
   }
 };
 
