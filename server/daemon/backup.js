@@ -300,63 +300,95 @@ async function runBackup() {
 }
 
 // ── Get Status of Backups in MinIO & Cloudflare R2 ──────────────────────────
-export async function getBackupStatus() {
-  const result = {
-    minio: { connected: false, files: [], error: null },
-    cloudflareR2: { configured: !!r2Client, connected: false, files: [], error: null },
-    lastBackupTime: null,
-  };
+const BACKUP_STATUS_TTL_MS = 120_000;
+let backupStatusCache = null;
+let backupStatusCachedAt = 0;
+let backupStatusInFlight = null;
 
-  // Check MinIO
-  try {
-    const minioFiles = [];
-    const stream = minioClient.listObjectsV2(MINIO_BUCKET, MINIO_PREFIX, true);
-    await new Promise((resolve, reject) => {
-      stream.on('data', obj => { if (obj.name) minioFiles.push(obj); });
-      stream.on('error', reject);
-      stream.on('end', resolve);
-    });
-    minioFiles.sort((a, b) => new Date(b.lastModified) - new Date(a.lastModified));
-    result.minio.connected = true;
-    result.minio.files = minioFiles.map(f => ({
-      name: f.name.replace(MINIO_PREFIX, ''),
-      size: f.size,
-      lastModified: f.lastModified,
-    }));
-  } catch (err) {
-    result.minio.error = err.message;
+export function invalidateBackupStatusCache() {
+  backupStatusCache = null;
+  backupStatusCachedAt = 0;
+}
+
+export async function getBackupStatus(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && backupStatusCache && now - backupStatusCachedAt < BACKUP_STATUS_TTL_MS) {
+    return backupStatusCache;
+  }
+  if (!forceRefresh && backupStatusInFlight) {
+    return backupStatusInFlight;
   }
 
-  // Check Cloudflare R2
-  if (r2Client) {
-    try {
-      const r2Files = [];
-      const stream = r2Client.listObjectsV2(R2_BUCKET, MINIO_PREFIX, true);
-      await new Promise((resolve, reject) => {
-        stream.on('data', obj => { if (obj.name) r2Files.push(obj); });
-        stream.on('error', reject);
-        stream.on('end', resolve);
-      });
-      r2Files.sort((a, b) => new Date(b.lastModified) - new Date(a.lastModified));
-      result.cloudflareR2.connected = true;
-      result.cloudflareR2.files = r2Files.map(f => ({
-        name: f.name.replace(MINIO_PREFIX, ''),
-        size: f.size,
-        lastModified: f.lastModified,
-      }));
-    } catch (err) {
-      result.cloudflareR2.error = err.message;
+  backupStatusInFlight = (async () => {
+    const result = {
+      minio: { connected: false, files: [], error: null },
+      cloudflareR2: { configured: !!r2Client, connected: false, files: [], error: null },
+      lastBackupTime: null,
+    };
+
+    // Check MinIO & Cloudflare R2 in parallel
+    const minioTask = (async () => {
+      try {
+        const minioFiles = [];
+        const stream = minioClient.listObjectsV2(MINIO_BUCKET, MINIO_PREFIX, true);
+        await new Promise((resolve, reject) => {
+          stream.on('data', obj => { if (obj.name) minioFiles.push(obj); });
+          stream.on('error', reject);
+          stream.on('end', resolve);
+        });
+        minioFiles.sort((a, b) => new Date(b.lastModified) - new Date(a.lastModified));
+        result.minio.connected = true;
+        result.minio.files = minioFiles.map(f => ({
+          name: f.name.replace(MINIO_PREFIX, ''),
+          size: f.size,
+          lastModified: f.lastModified,
+        }));
+      } catch (err) {
+        result.minio.error = err.message;
+      }
+    })();
+
+    const r2Task = (async () => {
+      if (!r2Client) return;
+      try {
+        const r2Files = [];
+        const stream = r2Client.listObjectsV2(R2_BUCKET, MINIO_PREFIX, true);
+        await new Promise((resolve, reject) => {
+          stream.on('data', obj => { if (obj.name) r2Files.push(obj); });
+          stream.on('error', reject);
+          stream.on('end', resolve);
+        });
+        r2Files.sort((a, b) => new Date(b.lastModified) - new Date(a.lastModified));
+        result.cloudflareR2.connected = true;
+        result.cloudflareR2.files = r2Files.map(f => ({
+          name: f.name.replace(MINIO_PREFIX, ''),
+          size: f.size,
+          lastModified: f.lastModified,
+        }));
+      } catch (err) {
+        result.cloudflareR2.error = err.message;
+      }
+    })();
+
+    await Promise.all([minioTask, r2Task]);
+
+    // Determine latest overall timestamp
+    const allFiles = [...result.minio.files, ...result.cloudflareR2.files];
+    if (allFiles.length > 0) {
+      allFiles.sort((a, b) => new Date(b.lastModified) - new Date(a.lastModified));
+      result.lastBackupTime = allFiles[0].lastModified;
     }
-  }
 
-  // Determine latest overall timestamp
-  const allFiles = [...result.minio.files, ...result.cloudflareR2.files];
-  if (allFiles.length > 0) {
-    allFiles.sort((a, b) => new Date(b.lastModified) - new Date(a.lastModified));
-    result.lastBackupTime = allFiles[0].lastModified;
-  }
+    backupStatusCache = result;
+    backupStatusCachedAt = Date.now();
+    return result;
+  })();
 
-  return result;
+  try {
+    return await backupStatusInFlight;
+  } finally {
+    backupStatusInFlight = null;
+  }
 }
 
 // ── Export runBackup for manual/test invocation ─────────────────────────────

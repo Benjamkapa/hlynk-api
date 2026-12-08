@@ -52,13 +52,21 @@ export const initStorage = async () => {
     }
 };
 
+export const buildPublicStorageUrl = (objectKey, baseUrlOverride) => {
+    const baseUrl = (baseUrlOverride || params.backend_url || 'https://api.hlynk.co.ke').replace(/\/$/, '');
+    const cleanKey = String(objectKey || '').replace(/^\/+/, '');
+    const encodedKey = cleanKey.split('/').map(seg => encodeURIComponent(seg)).join('/');
+    return `${baseUrl}/api/v1/storage/${bucketName}/${encodedKey}`;
+};
+
 /**
  * Upload a file to MinIO
  * @param {Object} file - The file object from express-fileupload
  * @param {String} folder - Subfolder (e.g., 'avatars', 'products')
+ * @param {Object} metadata - Optional attribution metadata ({ tenantId, ownerName })
  * @returns {String} - The public URL of the uploaded file
  */
-export const uploadFile = async (file, folder = 'general') => {
+export const uploadFile = async (file, folder = 'general', metadata = {}) => {
     // Determine if the uploaded file is an image and compress it using sharp
     let buffer = file.data;
     let size = file.size;
@@ -83,18 +91,22 @@ export const uploadFile = async (file, folder = 'general') => {
         }
     }
 
-    const safeName = (file.name || 'file').replace(/\s+/g, '_');
-    const fileName = `${folder}/${Date.now()}-${safeName}`;
+    const cleanFolder = String(folder || 'general')
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\.\./g, '') || 'general';
+    const safeName = (file.name || 'file').replace(/\s+/g, '_').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const fileName = `${cleanFolder}/${Date.now()}-${safeName}`;
 
-    await minioClient.putObject(bucketName, fileName, buffer, size, {
+    const putHeaders = {
         'Content-Type': mimeType
-    });
+    };
+    if (metadata?.tenantId) putHeaders['x-amz-meta-tenant-id'] = String(metadata.tenantId);
+    if (metadata?.ownerName) putHeaders['x-amz-meta-owner-name'] = String(metadata.ownerName).slice(0, 120);
+
+    await minioClient.putObject(bucketName, fileName, buffer, size, putHeaders);
 
     // Construct secure public URL via our backend proxy
-    const baseUrl = (params.backend_url || 'https://api.hlynk.co.ke').replace(/\/$/, '');
-    // URL format: https://api.hlynk.co.ke/api/v1/storage/hlynk-uploads/products/123.jpg
-    const finalFileName = fileName.split('/').pop();
-    return `${baseUrl}/api/v1/storage/${bucketName}/${folder}/${finalFileName}`;
+    return buildPublicStorageUrl(fileName);
 };
 
 /**

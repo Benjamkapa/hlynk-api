@@ -55,7 +55,8 @@ export const saveCredentials = async (req, res) => {
         const buffer = Buffer.from(certificate_b64, 'base64');
         const fileName = `certs/${tenantId}-${Date.now()}.pfx`;
         await minioClient.putObject(bucketName, fileName, buffer, buffer.length, {
-            'Content-Type': 'application/x-pkcs12'
+            'Content-Type': 'application/x-pkcs12',
+            'x-amz-meta-tenant-id': String(tenantId)
         });
         storedCertPath = fileName;
     }

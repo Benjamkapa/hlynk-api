@@ -44,9 +44,21 @@ export const globalRateLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => {
-    // Never rate-limit loopback
+    // Never rate-limit loopback, CORS preflight OPTIONS, or static media/storage asset reads
     const ip = req.clientIP || req.ip;
-    return ip === '127.0.0.1' || ip === '::1';
+    if (ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1') return true;
+    if (req.method === 'OPTIONS') return true;
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const p = req.path || '';
+      if (
+        p.startsWith('/api/v1/storage/') ||
+        p.startsWith('/uploads/') ||
+        p.startsWith('/assets/')
+      ) {
+        return true;
+      }
+    }
+    return false;
   },
   handler: (req, res) => {
     const ip = req.clientIP || req.ip;

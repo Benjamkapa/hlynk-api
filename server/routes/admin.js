@@ -36,6 +36,7 @@ import {
   getPayouts,
   markPayoutPaid,
   updatePayoutStatus,
+  updateReferralPayoutStatus,
   updateTenantPayoutAccount,
   listNewPayouts,
   getVaultStats,
@@ -43,6 +44,12 @@ import {
   extendSubscriptionDays,
   downloadDatabaseBackup,
   restoreDatabaseBackup,
+  getMedia,
+  uploadMedia,
+  updateMedia,
+  assignMediaProvider,
+  deleteMedia,
+  bulkDeleteMedia,
   getCloudBackupOverview,
   triggerCloudBackup,
   clearTableData,
@@ -103,6 +110,7 @@ router.get('/transactions/:id', getTransactionDetails);
 router.get('/payouts', getPayouts);
 router.post('/payouts/:tenantId/mark-paid', markPayoutPaid);
 router.patch('/payouts/:payoutId/status', updatePayoutStatus);
+router.patch('/referrals/:tenantId/payout-status', updateReferralPayoutStatus);
 router.get('/payouts/records', listNewPayouts);
 router.get('/finance/vault', getVaultStats);
 router.post('/test-b2c', testB2C);
@@ -122,5 +130,12 @@ router.patch('/reviews/:id', updatePlatformReviewStatus);
 
 router.get('/notifications', getSystemNotifications);
 router.delete('/notifications/:id', deleteSystemNotification);
+
+router.get('/media', getMedia);
+router.post('/media/upload', uploadMedia);
+router.put('/media/update', updateMedia);
+router.post('/media/assign', assignMediaProvider);
+router.post('/media/delete', deleteMedia);
+router.post('/media/bulk-delete', bulkDeleteMedia);
 
 export default router;

@@ -580,13 +580,13 @@ export const deleteProfileAndFacility = async (req, res) => {
  * Upload profile photo to storage
  */
 export const uploadPhoto = async (req, res) => {
-    const { userId } = req.user;
+    const { userId, tenantId } = req.user;
     if (!req.files || !req.files.file) {
         return res.status(400).json({ success: false, message: 'No file uploaded' });
     }
 
     try {
-        const url = await uploadFile(req.files.file, 'avatars');
+        const url = await uploadFile(req.files.file, 'avatars', { tenantId });
         await db.query(`UPDATE user SET photoUrl = ?, updatedAt = NOW() WHERE id = ?`, [url, userId]);
         return res.json({ success: true, data: { url } });
     } catch (err) {
@@ -605,7 +605,7 @@ export const uploadBanner = async (req, res) => {
     }
 
     try {
-        const url = await uploadFile(req.files.file, 'banners');
+        const url = await uploadFile(req.files.file, 'banners', { tenantId });
 
         // Merge bannerUrl into the existing operationalSettings JSON
         const [[row]] = await db.query(`SELECT operationalSettings FROM provider WHERE tenantId = ?`, [tenantId]);
@@ -658,7 +658,7 @@ export const uploadLogo = async (req, res) => {
             });
         }
 
-        const url = await uploadFile(req.files.file, 'logos');
+        const url = await uploadFile(req.files.file, 'logos', { tenantId });
 
         // Merge logoUrl into operationalSettings JSON & update provider.photoUrl
         const [[row]] = await db.query(`SELECT operationalSettings FROM provider WHERE tenantId = ?`, [tenantId]);

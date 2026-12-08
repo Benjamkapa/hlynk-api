@@ -1,6 +1,6 @@
 import mysql from 'mysql2/promise';
 import { db, runAutoMigrations } from '../dbms/mysql.js';
-import { minioClient, bucketName } from '../utils/storage.js';
+import { minioClient, bucketName, uploadFile, buildPublicStorageUrl } from '../utils/storage.js';
 import { initiateB2C } from '../utils/mpesa.js';
 import { validateKenyanPhone } from '../utils/phone.js';
 import { sendPushToTenant, createNotification, createAdminNotification } from './notifications.js';
@@ -2297,7 +2297,12 @@ export const getReferralRegistry = async (req, res) => {
           SELECT COALESCE(SUM(po.amount), 0)
           FROM payout po
           WHERE po.tenantId = t.id AND po.type = 'REFERRAL' AND po.status IN ('PENDING', 'FAILED')
-        ) as pendingReferrerPayout
+        ) as pendingReferrerPayout,
+        (
+          SELECT COALESCE(SUM(po.amount), 0)
+          FROM payout po
+          WHERE po.tenantId = t.id AND po.type = 'REFERRAL' AND po.status = 'PAID'
+        ) as settledReferrerPayout
       FROM tenant t
       LEFT JOIN subscription s ON s.tenantId = t.id
       LEFT JOIN user u ON u.tenantId = t.id AND u.role = 'PROVIDER'
@@ -2318,6 +2323,10 @@ export const getReferralRegistry = async (req, res) => {
       const monthlySplit = monthlyRate ? calculateReferrerSplit(monthlyRate) : null;
       const subStatusLabel = a.subStatus === 0 ? 'ACTIVE' : a.subStatus === 2 ? 'TRIAL' : 'EXPIRED';
 
+      const pendingPayout = Number(a.pendingReferrerPayout || 0);
+      const settledPayout = Number(a.settledReferrerPayout || 0);
+      const payoutStatus = pendingPayout > 0 ? 'PENDING' : settledPayout > 0 ? 'SETTLED' : 'NONE';
+
       return {
         tenantId: a.tenantId,
         businessName: a.businessName,
@@ -2335,7 +2344,9 @@ export const getReferralRegistry = async (req, res) => {
         totalPaid,
         totalReferrerCut: loggedCommission > 0 ? loggedCommission : total25FromPaid,
         totalHlynkShare: total75Retained,
-        pendingPayout: Number(a.pendingReferrerPayout || 0),
+        pendingPayout,
+        settledPayout,
+        payoutStatus,
         referredById: a.referredById,
         referrer: {
           userId: a.resolvedReferrerUserId,
@@ -2366,6 +2377,7 @@ export const getReferralRegistry = async (req, res) => {
         totalReferrerCut: 0,
         totalHlynkShare: 0,
         pendingPayout: 0,
+        settledPayout: 0,
       });
     }
 
@@ -2379,11 +2391,17 @@ export const getReferralRegistry = async (req, res) => {
       entry.totalReferrerCut += attr.totalReferrerCut;
       entry.totalHlynkShare += attr.totalHlynkShare;
       entry.pendingPayout += attr.pendingPayout;
+      entry.settledPayout += attr.settledPayout;
     }
 
-    const partners = Array.from(partnerMap.values()).sort(
-      (a, b) => b.totalReferrerCut - a.totalReferrerCut || b.referredCount - a.referredCount
-    );
+    const partners = Array.from(partnerMap.values())
+      .map((p) => ({
+        ...p,
+        payoutStatus: p.pendingPayout > 0 ? 'PENDING' : p.settledPayout > 0 ? 'SETTLED' : 'NONE',
+      }))
+      .sort(
+        (a, b) => b.totalReferrerCut - a.totalReferrerCut || b.referredCount - a.referredCount
+      );
 
     const summary = attributions.reduce(
       (acc, a) => {
@@ -2392,6 +2410,7 @@ export const getReferralRegistry = async (req, res) => {
         acc.totalHlynk75 += a.totalHlynkShare;
         acc.totalReferrer25 += a.totalReferrerCut;
         acc.totalPendingPayout += a.pendingPayout;
+        acc.totalSettledPayout += a.settledPayout;
         return acc;
       },
       {
@@ -2401,6 +2420,7 @@ export const getReferralRegistry = async (req, res) => {
         totalHlynk75: 0,
         totalReferrer25: 0,
         totalPendingPayout: 0,
+        totalSettledPayout: 0,
         referrerRate: REFERRER_SHARE_RATE,
         hlynkRate: HLYNK_SHARE_RATE,
       }
@@ -2710,6 +2730,83 @@ export const updatePayoutStatus = async (req, res) => {
   } catch (err) {
     console.error('[UPDATE-PAYOUT-STATUS] Error:', err);
     return res.status(500).json({ success: false, message: err.message || 'Failed to update payout status' });
+  }
+};
+
+export const updateReferralPayoutStatus = async (req, res) => {
+  const { tenantId } = req.params;
+  const rawStatus = String(req.body?.status || '').toUpperCase();
+  const scope = req.body?.scope === 'referrer' ? 'referrer' : 'referee';
+  const adminId = req.user?.userId || 'system';
+
+  if (!['PENDING', 'PAID'].includes(rawStatus)) {
+    return res.status(400).json({ success: false, message: 'Status must be PENDING or PAID' });
+  }
+
+  try {
+    let targetIds = [];
+    if (scope === 'referrer') {
+      const [userRows] = await db.query(
+        `SELECT id FROM user WHERE tenantId = ?`,
+        [tenantId]
+      );
+      const referrerKeys = [tenantId, ...userRows.map((u) => u.id)].filter(Boolean);
+      const placeholders = referrerKeys.map(() => '?').join(',');
+      const [payoutRows] = await db.query(
+        `
+          SELECT po.id
+          FROM payout po
+          JOIN tenant t ON t.id = po.tenantId
+          WHERE po.type = 'REFERRAL'
+            AND (po.refereeId IN (${placeholders}) OR t.referredById IN (${placeholders}))
+        `,
+        [...referrerKeys, ...referrerKeys]
+      );
+      targetIds = payoutRows.map((r) => r.id);
+    } else {
+      const [payoutRows] = await db.query(
+        `SELECT id FROM payout WHERE tenantId = ? AND type = 'REFERRAL'`,
+        [tenantId]
+      );
+      targetIds = payoutRows.map((r) => r.id);
+    }
+
+    if (targetIds.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: 'No referral payout records found for this selection yet.'
+      });
+    }
+
+    const idPlaceholders = targetIds.map(() => '?').join(',');
+    if (rawStatus === 'PAID') {
+      await db.query(
+        `UPDATE payout SET status = 'PAID', processedAt = NOW(), updatedAt = NOW() WHERE id IN (${idPlaceholders})`,
+        targetIds
+      );
+    } else {
+      await db.query(
+        `UPDATE payout SET status = 'PENDING', processedAt = NULL, updatedAt = NOW() WHERE id IN (${idPlaceholders})`,
+        targetIds
+      );
+    }
+
+    await db.query(
+      `INSERT INTO activitylog (id, tenantId, userId, action, logName, details, createdAt) VALUES (?, ?, ?, 'Referral Payout Status Updated', 'Financials', ?, NOW())`,
+      [ulid(), tenantId, adminId, `Marked ${targetIds.length} referral payout(s) (${scope}) as ${rawStatus}`]
+    ).catch(() => {});
+
+    return res.json({
+      success: true,
+      message:
+        rawStatus === 'PAID'
+          ? `Marked ${targetIds.length} payout${targetIds.length === 1 ? '' : 's'} as settled`
+          : `Reopened ${targetIds.length} payout${targetIds.length === 1 ? '' : 's'} as pending`,
+      data: { updatedCount: targetIds.length, status: rawStatus }
+    });
+  } catch (err) {
+    console.error('[UPDATE-REFERRAL-PAYOUT-STATUS] Error:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Failed to update referral payout status' });
   }
 };
 
@@ -3197,8 +3294,9 @@ export const deleteSystemNotification = async (req, res) => {
 
 export const getCloudBackupOverview = async (req, res) => {
   try {
-    const { getBackupStatus, runBackup } = await import('../daemon/backup.js');
-    const status = await getBackupStatus();
+    const { getBackupStatus } = await import('../daemon/backup.js');
+    const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+    const status = await getBackupStatus(forceRefresh);
     return res.json({ success: true, data: status });
   } catch (err) {
     console.error('getCloudBackupOverview Error:', err);
@@ -3208,12 +3306,736 @@ export const getCloudBackupOverview = async (req, res) => {
 
 export const triggerCloudBackup = async (req, res) => {
   try {
-    const { runBackup, getBackupStatus } = await import('../daemon/backup.js');
+    const { runBackup, getBackupStatus, invalidateBackupStatusCache } = await import('../daemon/backup.js');
     await runBackup();
-    const status = await getBackupStatus();
+    invalidateBackupStatusCache();
+    const status = await getBackupStatus(true);
     return res.json({ success: true, message: 'Cloud backup snapshot executed successfully!', data: status });
   } catch (err) {
     console.error('triggerCloudBackup Error:', err);
     return res.status(500).json({ success: false, message: 'Backup execution failed: ' + err.message });
+  }
+};
+
+// -------------------------------------------------
+// Cloud Storage (MinIO) CRUD & Uploader Attribution
+// -------------------------------------------------
+const IMAGE_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'avif']);
+
+const extractMinioObjectKey = (raw) => {
+  if (!raw || typeof raw !== 'string') return '';
+  let value = raw.trim();
+  if (!value) return '';
+
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      value = new URL(value).pathname;
+    } catch {
+      // keep raw
+    }
+  } else {
+    value = value.split('?')[0].split('#')[0];
+  }
+
+  value = value.replace(/^\/+/, '');
+  const storageMatch = value.match(/^api\/v1\/storage\/[^/]+\/(.+)$/i);
+  if (storageMatch) {
+    value = storageMatch[1];
+  } else if (value.startsWith(`${bucketName}/`)) {
+    value = value.slice(bucketName.length + 1);
+  } else if (value.startsWith('uploads/')) {
+    value = value.slice('uploads/'.length);
+  }
+
+  try {
+    value = decodeURIComponent(value);
+  } catch {
+    // ignore malformed URI sequences
+  }
+
+  if (value.includes('..')) return '';
+  return value.replace(/^\/+/, '');
+};
+
+const listAllMinioObjects = () =>
+  new Promise((resolve, reject) => {
+    const objects = [];
+    const stream = minioClient.listObjectsV2(bucketName, '', true);
+    stream.on('data', (obj) => {
+      if (obj && obj.name && !obj.name.endsWith('/')) {
+        objects.push(obj);
+      }
+    });
+    stream.on('error', (err) => reject(err));
+    stream.on('end', () => resolve(objects));
+  });
+
+const streamToBuffer = (stream) =>
+  new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', (chunk) => chunks.push(chunk));
+    stream.on('error', (err) => reject(err));
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+
+const MEDIA_INDEX_TTL_MS = 60_000;
+let mediaIndexCache = null;
+let mediaIndexCachedAt = 0;
+let mediaIndexInFlight = null;
+const statMetaCache = new Map();
+
+const invalidateMediaIndexCache = () => {
+  mediaIndexCache = null;
+  mediaIndexCachedAt = 0;
+};
+
+const recomputeOwners = (files) => {
+  const ownersMap = new Map();
+  for (const f of files) {
+    const existing = ownersMap.get(f.ownerId);
+    if (existing) {
+      existing.count += 1;
+      existing.totalSize += f.size;
+    } else {
+      ownersMap.set(f.ownerId, {
+        ownerId: f.ownerId,
+        ownerName: f.ownerName,
+        businessName: f.businessName,
+        count: 1,
+        totalSize: f.size
+      });
+    }
+  }
+  return Array.from(ownersMap.values()).sort((a, b) => a.businessName.localeCompare(b.businessName));
+};
+
+const buildMediaIndex = async () => {
+  const [
+    objects,
+    [productRows],
+    [providerRows],
+    [userRows],
+    [resourceRows],
+    [requestRows],
+    [etimsRows],
+    [tenantRows]
+  ] = await Promise.all([
+    listAllMinioObjects(),
+    db.query(`
+      SELECT p.imageUrl, p.name AS itemName, p.tenantId, t.businessName
+      FROM product p
+      LEFT JOIN tenant t ON t.id = p.tenantId
+      WHERE p.imageUrl IS NOT NULL AND p.imageUrl != ''
+    `).catch(() => [[]]),
+    db.query(`
+      SELECT pr.photoUrl, pr.operationalSettings, pr.name AS providerName, pr.tenantId, t.businessName
+      FROM provider pr
+      LEFT JOIN tenant t ON t.id = pr.tenantId
+    `).catch(() => [[]]),
+    db.query(`
+      SELECT u.photoUrl, u.name AS userName, u.email, u.tenantId, t.businessName
+      FROM user u
+      LEFT JOIN tenant t ON t.id = u.tenantId
+      WHERE u.photoUrl IS NOT NULL AND u.photoUrl != ''
+    `).catch(() => [[]]),
+    db.query(`
+      SELECT r.name AS itemName, r.metadata, r.tenantId, t.businessName
+      FROM resource r
+      LEFT JOIN tenant t ON t.id = r.tenantId
+      WHERE r.metadata IS NOT NULL
+    `).catch(() => [[]]),
+    db.query(`
+      SELECT req.tenantId, req.message, t.businessName
+      FROM request req
+      LEFT JOIN tenant t ON t.id = req.tenantId
+      WHERE req.message IS NOT NULL
+        AND (req.message LIKE '%/storage/%' OR req.message LIKE '%receipts/%')
+    `).catch(() => [[]]),
+    db.query(`
+      SELECT ec.provider_id AS tenantId, ec.certificate_b64, t.businessName
+      FROM etims_credentials ec
+      LEFT JOIN tenant t ON t.id = ec.provider_id
+      WHERE ec.certificate_b64 LIKE 'certs/%'
+    `).catch(() => [[]]),
+    db.query(`
+      SELECT id, businessName
+      FROM tenant
+      ORDER BY businessName ASC
+    `).catch(() => [[]])
+  ]);
+
+  const keyToOwner = new Map();
+  const basenameToOwner = new Map();
+  const ambiguousBasenames = new Set();
+  const tenantNameById = new Map();
+  for (const t of tenantRows || []) {
+    if (t.id) tenantNameById.set(String(t.id), t.businessName || 'Unnamed Business');
+  }
+
+  const registerAttribution = (rawUrl, info) => {
+    const key = extractMinioObjectKey(rawUrl);
+    if (!key) return;
+    if (!keyToOwner.has(key)) {
+      keyToOwner.set(key, info);
+    }
+    const base = key.split('/').pop();
+    if (base && !ambiguousBasenames.has(base)) {
+      const existing = basenameToOwner.get(base);
+      if (!existing) {
+        basenameToOwner.set(base, info);
+      } else if (existing.ownerId !== info.ownerId) {
+        basenameToOwner.delete(base);
+        ambiguousBasenames.add(base);
+      }
+    }
+  };
+
+  for (const row of productRows || []) {
+    const label = row.businessName || 'Unknown Business';
+    registerAttribution(row.imageUrl, {
+      ownerId: row.tenantId ? String(row.tenantId) : 'unassigned',
+      ownerName: label,
+      businessName: label,
+      source: 'product',
+      linkedItem: row.itemName || null
+    });
+  }
+
+  for (const row of providerRows || []) {
+    const label = row.businessName || row.providerName || 'Unknown Business';
+    const baseInfo = {
+      ownerId: row.tenantId ? String(row.tenantId) : 'unassigned',
+      ownerName: row.providerName || label,
+      businessName: label,
+      source: 'provider',
+      linkedItem: row.providerName || label
+    };
+    if (row.photoUrl) registerAttribution(row.photoUrl, baseInfo);
+
+    if (row.operationalSettings) {
+      try {
+        const settings = typeof row.operationalSettings === 'string'
+          ? JSON.parse(row.operationalSettings)
+          : row.operationalSettings;
+        for (const field of ['logoUrl', 'bannerUrl', 'coverUrl', 'avatarUrl', 'photoUrl']) {
+          if (settings?.[field]) {
+            registerAttribution(settings[field], baseInfo);
+          }
+        }
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+  }
+
+  for (const row of userRows || []) {
+    const label = row.businessName || row.userName || row.email || 'User';
+    registerAttribution(row.photoUrl, {
+      ownerId: row.tenantId ? String(row.tenantId) : `user:${row.email || row.userName || 'unknown'}`,
+      ownerName: row.userName || row.email || label,
+      businessName: row.businessName || 'User Profile',
+      source: 'user',
+      linkedItem: row.userName || row.email || null
+    });
+  }
+
+  for (const row of resourceRows || []) {
+    const label = row.businessName || 'Unknown Business';
+    const info = {
+      ownerId: row.tenantId ? String(row.tenantId) : 'unassigned',
+      ownerName: label,
+      businessName: label,
+      source: 'resource',
+      linkedItem: row.itemName || null
+    };
+    if (row.metadata) {
+      try {
+        const meta = typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata;
+        for (const field of ['imageUrl', 'thumbnailUrl', 'photoUrl', 'bannerUrl']) {
+          if (meta?.[field]) registerAttribution(meta[field], info);
+        }
+        for (const arrField of ['images', 'gallery']) {
+          if (Array.isArray(meta?.[arrField])) {
+            for (const img of meta[arrField]) {
+              if (typeof img === 'string') registerAttribution(img, info);
+              else if (img?.url) registerAttribution(img.url, info);
+            }
+          }
+        }
+      } catch {
+        // ignore invalid metadata JSON
+      }
+    }
+  }
+
+  for (const row of requestRows || []) {
+    const label = row.businessName || 'Unknown Business';
+    const info = {
+      ownerId: row.tenantId ? String(row.tenantId) : 'unassigned',
+      ownerName: label,
+      businessName: label,
+      source: 'receipt',
+      linkedItem: 'Payment Receipt'
+    };
+    try {
+      const msg = typeof row.message === 'string' ? JSON.parse(row.message) : row.message;
+      if (msg?.receiptUrl) registerAttribution(msg.receiptUrl, info);
+      if (msg?.paymentEvidence?.receiptUrl) registerAttribution(msg.paymentEvidence.receiptUrl, info);
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  for (const row of etimsRows || []) {
+    const label = row.businessName || 'Unknown Business';
+    registerAttribution(row.certificate_b64, {
+      ownerId: row.tenantId ? String(row.tenantId) : 'unassigned',
+      ownerName: label,
+      businessName: label,
+      source: 'etims',
+      linkedItem: 'eTIMS Certificate'
+    });
+  }
+
+  let totalSize = 0;
+  let imageCount = 0;
+  let documentCount = 0;
+  const folderSet = new Set();
+
+  const files = objects
+    .map((obj) => {
+      const parts = obj.name.split('/');
+      const name = parts[parts.length - 1] || obj.name;
+      const folder = parts.length > 1 ? parts.slice(0, -1).join('/') : 'root';
+      const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+      const type = IMAGE_EXTENSIONS.has(ext) ? 'IMAGE' : 'DOCUMENT';
+      const size = Number(obj.size || 0);
+      totalSize += size;
+      if (type === 'IMAGE') imageCount += 1;
+      else documentCount += 1;
+      folderSet.add(folder);
+
+      let owner = keyToOwner.get(obj.name) || basenameToOwner.get(name);
+      if (!owner && folder === 'certs') {
+        const prefixId = name.split('-')[0];
+        if (prefixId && tenantNameById.has(prefixId)) {
+          const biz = tenantNameById.get(prefixId);
+          owner = {
+            ownerId: prefixId,
+            ownerName: biz,
+            businessName: biz,
+            source: 'etims',
+            linkedItem: 'eTIMS Certificate'
+          };
+        }
+      }
+      if (!owner) {
+        const lower = obj.name.toLowerCase();
+        if (lower.startsWith('backups/') || lower.startsWith('db-backups/') || lower.endsWith('.sql') || lower.endsWith('.sql.gz')) {
+          owner = {
+            ownerId: 'system',
+            ownerName: 'System Backups',
+            businessName: 'System Backups',
+            source: 'backup',
+            linkedItem: null
+          };
+        } else {
+          const cachedMeta = statMetaCache.get(`${obj.name}:${obj.etag || ''}`);
+          if (cachedMeta) {
+            owner = cachedMeta;
+          } else {
+            owner = {
+              ownerId: 'unassigned',
+              ownerName: 'Unassigned / Orphan',
+              businessName: 'Unassigned',
+              source: 'minio',
+              linkedItem: null,
+              needsStat: true
+            };
+          }
+        }
+      }
+
+      const publicUrl = buildPublicStorageUrl(obj.name);
+      const versionedUrl = obj.etag ? `${publicUrl}?v=${encodeURIComponent(obj.etag)}` : publicUrl;
+
+      return {
+        name,
+        path: obj.name,
+        url: versionedUrl,
+        type,
+        folder,
+        size,
+        lastModified: obj.lastModified ? new Date(obj.lastModified).toISOString() : null,
+        etag: obj.etag || null,
+        ownerId: owner.ownerId,
+        ownerName: owner.ownerName,
+        businessName: owner.businessName,
+        source: owner.source,
+        linkedItem: owner.linkedItem || null,
+        _needsStat: Boolean(owner.needsStat)
+      };
+    })
+    .sort((a, b) => new Date(b.lastModified || 0).getTime() - new Date(a.lastModified || 0).getTime());
+
+  return {
+    files,
+    tenantNameById,
+    stats: {
+      totalFiles: files.length,
+      totalSize,
+      imageCount,
+      documentCount
+    },
+    folders: Array.from(folderSet).sort((a, b) => a.localeCompare(b)),
+    owners: recomputeOwners(files),
+    tenants: (tenantRows || []).map((t) => ({ id: String(t.id), businessName: t.businessName })),
+    cachedAt: Date.now()
+  };
+};
+
+const getMediaIndex = async (forceRefresh = false) => {
+  const now = Date.now();
+  if (!forceRefresh && mediaIndexCache && now - mediaIndexCachedAt < MEDIA_INDEX_TTL_MS) {
+    return { index: mediaIndexCache, fromCache: true };
+  }
+  if (!forceRefresh && mediaIndexInFlight) {
+    const index = await mediaIndexInFlight;
+    return { index, fromCache: true };
+  }
+
+  mediaIndexInFlight = buildMediaIndex().then((idx) => {
+    mediaIndexCache = idx;
+    mediaIndexCachedAt = Date.now();
+    return idx;
+  });
+
+  try {
+    const index = await mediaIndexInFlight;
+    return { index, fromCache: false };
+  } finally {
+    mediaIndexInFlight = null;
+  }
+};
+
+export const getMedia = async (req, res) => {
+  try {
+    const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+    const page = Math.max(1, parseInt(req.query?.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query?.limit, 10) || 24));
+    const search = String(req.query?.search || '').trim().toLowerCase();
+    const folder = String(req.query?.folder || 'all');
+    const owner = String(req.query?.owner || 'all');
+    const type = String(req.query?.type || 'ALL').toUpperCase();
+
+    const { index, fromCache } = await getMediaIndex(forceRefresh);
+
+    const filtered = index.files.filter((file) => {
+      if (folder !== 'all' && file.folder !== folder) return false;
+      if (owner !== 'all' && file.ownerId !== owner) return false;
+      if (type !== 'ALL' && file.type !== type) return false;
+      if (search) {
+        const hay = `${file.name} ${file.path} ${file.ownerName} ${file.businessName} ${file.linkedItem || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    const total = filtered.length;
+    const pages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, pages);
+    const start = (safePage - 1) * limit;
+    const pageSlice = filtered.slice(start, start + limit);
+
+    // Lazily stat only unmapped objects on the current page (bounded ETag cache)
+    const needStat = pageSlice.filter((item) => item._needsStat);
+    if (needStat.length > 0) {
+      if (statMetaCache.size > 2000) statMetaCache.clear();
+      await Promise.all(
+        needStat.map(async (item) => {
+          try {
+            const stat = await minioClient.statObject(bucketName, item.path);
+            const meta = stat?.metaData || {};
+            const metaTenantId = meta['x-amz-meta-tenant-id'] || meta['tenant-id'];
+            const metaOwnerName = meta['x-amz-meta-owner-name'] || meta['owner-name'];
+            if (metaTenantId || metaOwnerName) {
+              const resolvedBiz = (metaTenantId && index.tenantNameById.get(String(metaTenantId))) || metaOwnerName || 'Admin Upload';
+              const resolved = {
+                ownerId: metaTenantId ? String(metaTenantId) : `meta:${resolvedBiz}`,
+                ownerName: metaOwnerName || resolvedBiz,
+                businessName: resolvedBiz,
+                source: 'minio-meta',
+                linkedItem: null
+              };
+              statMetaCache.set(`${item.path}:${item.etag || ''}`, resolved);
+              Object.assign(item, resolved);
+            } else {
+              statMetaCache.set(`${item.path}:${item.etag || ''}`, {
+                ownerId: 'unassigned',
+                ownerName: 'Unassigned / Orphan',
+                businessName: 'Unassigned',
+                source: 'minio',
+                linkedItem: null
+              });
+            }
+          } catch {
+            // ignore stat error
+          } finally {
+            item._needsStat = false;
+          }
+        })
+      );
+      index.owners = recomputeOwners(index.files);
+    }
+
+    const sanitizedPageItems = pageSlice.map(({ _needsStat, ...rest }) => rest);
+
+    return res.json({
+      success: true,
+      data: sanitizedPageItems,
+      pagination: { page: safePage, limit, total, pages },
+      stats: index.stats,
+      folders: index.folders,
+      owners: index.owners,
+      tenants: index.tenants,
+      bucket: bucketName,
+      cachedAt: new Date(index.cachedAt).toISOString(),
+      fromCache
+    });
+  } catch (err) {
+    console.error('getMedia Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to list MinIO storage objects: ' + err.message });
+  }
+};
+
+export const uploadMedia = async (req, res) => {
+  try {
+    const rawFiles = req.files?.files || req.files?.file;
+    if (!rawFiles) {
+      return res.status(400).json({ success: false, message: 'No file(s) provided for upload.' });
+    }
+
+    const fileList = Array.isArray(rawFiles) ? rawFiles : [rawFiles];
+    const folder = (req.body?.folder || 'general').trim() || 'general';
+    const tenantId = req.body?.tenantId ? String(req.body.tenantId).trim() : '';
+    let ownerName = req.body?.ownerName ? String(req.body.ownerName).trim() : '';
+
+    if (tenantId && !ownerName) {
+      const [rows] = await db.query('SELECT businessName FROM tenant WHERE id = ? LIMIT 1', [tenantId]).catch(() => [[]]);
+      if (rows?.[0]?.businessName) ownerName = rows[0].businessName;
+    }
+
+    if (!ownerName && req.user?.name) {
+      ownerName = req.user.name;
+    }
+
+    const uploaded = [];
+    for (const file of fileList) {
+      const url = await uploadFile(file, folder, { tenantId, ownerName });
+      uploaded.push({
+        name: file.name,
+        url,
+        path: extractMinioObjectKey(url),
+        folder,
+        ownerId: tenantId || 'admin',
+        ownerName: ownerName || 'Admin'
+      });
+    }
+
+    invalidateMediaIndexCache();
+
+    return res.status(201).json({
+      success: true,
+      message: `Uploaded ${uploaded.length} file${uploaded.length === 1 ? '' : 's'} to MinIO.`,
+      data: uploaded
+    });
+  } catch (err) {
+    console.error('uploadMedia Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to upload file(s): ' + err.message });
+  }
+};
+
+export const updateMedia = async (req, res) => {
+  try {
+    const { path: rawPath, newName, newFolder, tenantId } = req.body || {};
+    const oldKey = extractMinioObjectKey(rawPath);
+    if (!oldKey) {
+      return res.status(400).json({ success: false, message: 'Invalid or missing file path.' });
+    }
+
+    const oldParts = oldKey.split('/');
+    const oldName = oldParts[oldParts.length - 1];
+    const oldFolder = oldParts.length > 1 ? oldParts.slice(0, -1).join('/') : '';
+
+    let targetFolder = oldFolder;
+    if (typeof newFolder === 'string') {
+      const cleaned = newFolder.trim().replace(/^\/+|\/+$/g, '').replace(/\.\./g, '');
+      targetFolder = cleaned === 'root' ? '' : cleaned;
+    }
+
+    let targetName = oldName;
+    if (typeof newName === 'string' && newName.trim()) {
+      const cleanedName = newName.trim().replace(/[\\/]/g, '_').replace(/\s+/g, '_').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const oldExt = oldName.includes('.') ? `.${oldName.split('.').pop()}` : '';
+      const hasExt = cleanedName.includes('.');
+      targetName = hasExt || !oldExt ? cleanedName : `${cleanedName}${oldExt}`;
+    }
+
+    const newKey = targetFolder ? `${targetFolder}/${targetName}` : targetName;
+    const hasTenantUpdate = typeof tenantId === 'string';
+    if (newKey === oldKey && !hasTenantUpdate) {
+      return res.json({
+        success: true,
+        message: 'No changes made.',
+        data: { path: oldKey, url: buildPublicStorageUrl(oldKey), name: oldName, folder: oldFolder || 'root' }
+      });
+    }
+
+    const stat = await minioClient.statObject(bucketName, oldKey);
+    const objectStream = await minioClient.getObject(bucketName, oldKey);
+    const buffer = await streamToBuffer(objectStream);
+
+    const putHeaders = {
+      'Content-Type': stat?.metaData?.['content-type'] || 'application/octet-stream'
+    };
+
+    if (hasTenantUpdate) {
+      const cleanTenantId = tenantId.trim();
+      if (cleanTenantId) {
+        const [rows] = await db.query('SELECT businessName FROM tenant WHERE id = ? LIMIT 1', [cleanTenantId]).catch(() => [[]]);
+        const bizName = rows?.[0]?.businessName || 'Provider';
+        putHeaders['x-amz-meta-tenant-id'] = cleanTenantId;
+        putHeaders['x-amz-meta-owner-name'] = bizName.slice(0, 120);
+        statMetaCache.set(`${newKey}:${stat?.etag || ''}`, {
+          ownerId: cleanTenantId,
+          ownerName: bizName,
+          businessName: bizName,
+          source: 'minio-meta',
+          linkedItem: null
+        });
+      } else {
+        statMetaCache.delete(`${oldKey}:${stat?.etag || ''}`);
+      }
+    } else {
+      if (stat?.metaData?.['x-amz-meta-tenant-id']) {
+        putHeaders['x-amz-meta-tenant-id'] = stat.metaData['x-amz-meta-tenant-id'];
+      }
+      if (stat?.metaData?.['x-amz-meta-owner-name']) {
+        putHeaders['x-amz-meta-owner-name'] = stat.metaData['x-amz-meta-owner-name'];
+      }
+    }
+
+    await minioClient.putObject(bucketName, newKey, buffer, buffer.length, putHeaders);
+    if (newKey !== oldKey) {
+      await minioClient.removeObject(bucketName, oldKey);
+      const newUrl = buildPublicStorageUrl(newKey);
+      const oldUrlPattern = `%/${oldKey}`;
+      await Promise.all([
+        db.query('UPDATE product SET imageUrl = ? WHERE imageUrl LIKE ?', [newUrl, oldUrlPattern]).catch(() => {}),
+        db.query('UPDATE provider SET photoUrl = ? WHERE photoUrl LIKE ?', [newUrl, oldUrlPattern]).catch(() => {}),
+        db.query('UPDATE user SET photoUrl = ? WHERE photoUrl LIKE ?', [newUrl, oldUrlPattern]).catch(() => {})
+      ]);
+    }
+
+    invalidateMediaIndexCache();
+
+    return res.json({
+      success: true,
+      message: 'File updated in MinIO.',
+      data: {
+        path: newKey,
+        url: buildPublicStorageUrl(newKey),
+        name: targetName,
+        folder: targetFolder || 'root'
+      }
+    });
+  } catch (err) {
+    console.error('updateMedia Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update file: ' + err.message });
+  }
+};
+
+export const assignMediaProvider = async (req, res) => {
+  try {
+    const rawPaths = Array.isArray(req.body?.paths) ? req.body.paths : [];
+    const tenantId = typeof req.body?.tenantId === 'string' ? req.body.tenantId.trim() : '';
+    const keys = Array.from(new Set(rawPaths.map(extractMinioObjectKey).filter(Boolean)));
+    if (keys.length === 0) {
+      return res.status(400).json({ success: false, message: 'No valid file paths provided.' });
+    }
+    if (!tenantId) {
+      return res.status(400).json({ success: false, message: 'Please select a provider to assign.' });
+    }
+
+    const [rows] = await db.query('SELECT businessName FROM tenant WHERE id = ? LIMIT 1', [tenantId]).catch(() => [[]]);
+    if (!rows?.[0]) {
+      return res.status(404).json({ success: false, message: 'Selected provider was not found.' });
+    }
+    const businessName = rows[0].businessName || 'Provider';
+
+    let updated = 0;
+    for (const key of keys) {
+      try {
+        const stat = await minioClient.statObject(bucketName, key);
+        const objectStream = await minioClient.getObject(bucketName, key);
+        const buffer = await streamToBuffer(objectStream);
+        await minioClient.putObject(bucketName, key, buffer, buffer.length, {
+          'Content-Type': stat?.metaData?.['content-type'] || 'application/octet-stream',
+          'x-amz-meta-tenant-id': tenantId,
+          'x-amz-meta-owner-name': businessName.slice(0, 120)
+        });
+        statMetaCache.delete(`${key}:${stat?.etag || ''}`);
+        updated += 1;
+      } catch (err) {
+        console.warn(`assignMediaProvider warning for ${key}:`, err.message);
+      }
+    }
+
+    invalidateMediaIndexCache();
+    return res.json({
+      success: true,
+      message: `Assigned ${updated} file${updated === 1 ? '' : 's'} to ${businessName}.`,
+      data: { updated, tenantId, businessName }
+    });
+  } catch (err) {
+    console.error('assignMediaProvider Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to assign provider: ' + err.message });
+  }
+};
+
+export const deleteMedia = async (req, res) => {
+  try {
+    const objectKey = extractMinioObjectKey(req.body?.path);
+    if (!objectKey) {
+      return res.status(400).json({ success: false, message: 'Valid file path is required.' });
+    }
+
+    await minioClient.removeObject(bucketName, objectKey);
+    invalidateMediaIndexCache();
+    return res.json({ success: true, message: 'File deleted from MinIO.' });
+  } catch (err) {
+    console.error('deleteMedia Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to delete file: ' + err.message });
+  }
+};
+
+export const bulkDeleteMedia = async (req, res) => {
+  try {
+    const rawPaths = Array.isArray(req.body?.paths) ? req.body.paths : [];
+    const keys = Array.from(new Set(rawPaths.map(extractMinioObjectKey).filter(Boolean)));
+    if (keys.length === 0) {
+      return res.status(400).json({ success: false, message: 'No valid file paths provided.' });
+    }
+
+    await minioClient.removeObjects(bucketName, keys);
+    invalidateMediaIndexCache();
+    return res.json({
+      success: true,
+      message: `Deleted ${keys.length} file${keys.length === 1 ? '' : 's'} from MinIO.`,
+      deleted: keys.length
+    });
+  } catch (err) {
+    console.error('bulkDeleteMedia Error:', err);
+    return res.status(500).json({ success: false, message: 'Failed to delete selected files: ' + err.message });
   }
 };

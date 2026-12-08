@@ -215,7 +215,7 @@ export const uploadResourceImage = async (req, res) => {
       return res.status(400).json({ success: false, message: 'No file uploaded' });
     }
     const file = req.files.file || req.files.photo;
-    const url = await uploadFile(file, 'resources');
+    const url = await uploadFile(file, 'resources', { tenantId: req.user?.tenantId });
     res.status(200).json({ success: true, data: { url } });
   } catch (error) {
     console.error("Error uploading resource image:", error);

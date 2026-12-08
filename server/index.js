@@ -183,24 +183,56 @@ app.use("/api/v1/events", eventRoutes);
 app.use("/api/v1/operations", operationRoutes);
 app.use("/api/v1/public", publicRoutes);
 
-// Secure Storage Proxy (Fixes Mixed Content errors)
-app.get("/api/v1/storage/:bucket/:folder/:file", async (req, res) => {
+// Secure Storage Proxy (Fixes Mixed Content errors & supports nested/root MinIO paths)
+const STORAGE_MIME_TYPES = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  pdf: 'application/pdf',
+  json: 'application/json',
+  txt: 'text/plain',
+  csv: 'text/csv',
+  sql: 'application/sql',
+  gz: 'application/gzip',
+  zip: 'application/zip',
+  p12: 'application/x-pkcs12',
+};
+
+const serveMinioObject = async (req, res, bucket, rawObjectName) => {
   try {
-    const { bucket, folder, file } = req.params;
-    const objectName = `${folder}/${file}`;
-
-    // Set Content-Type based on extension
-    const ext = file.split('.').pop().toLowerCase();
-    const mimeTypes = { 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png', 'gif': 'image/gif', 'webp': 'image/webp' };
-    if (mimeTypes[ext]) res.setHeader('Content-Type', mimeTypes[ext]);
-
+    const objectName = decodeURIComponent(String(rawObjectName || '')).replace(/^\/+/, '');
+    if (!bucket || !objectName || objectName.includes('..')) {
+      return res.status(400).end();
+    }
+    const ext = objectName.split('.').pop().toLowerCase();
+    if (STORAGE_MIME_TYPES[ext]) {
+      res.setHeader('Content-Type', STORAGE_MIME_TYPES[ext]);
+    }
     const stream = await minioClient.getObject(bucket, objectName);
-    res.setHeader('Cache-Control', 'public, max-age=31536000');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    stream.on('error', (err) => {
+      console.error(`❌ Storage Proxy Stream Error [${objectName}]:`, err.message);
+      if (!res.headersSent) res.status(404).end();
+    });
     stream.pipe(res);
   } catch (err) {
-    console.error(`❌ Storage Proxy Error [${req.params.folder}/${req.params.file}]:`, err.message);
-    res.status(404).end();
+    console.error(`❌ Storage Proxy Error [${rawObjectName}]:`, err.message);
+    if (!res.headersSent) res.status(404).end();
   }
+};
+
+app.get("/api/v1/storage/:bucket/:folder/:file", (req, res) => {
+  return serveMinioObject(req, res, req.params.bucket, `${req.params.folder}/${req.params.file}`);
+});
+
+app.use("/api/v1/storage/:bucket", (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  const objectName = req.path.replace(/^\/+/, '');
+  if (!objectName) return res.status(404).end();
+  return serveMinioObject(req, res, req.params.bucket, objectName);
 });
 
 // Home route

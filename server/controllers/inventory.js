@@ -213,7 +213,7 @@ export const uploadProductImage = async (req, res) => {
     const oldImageUrl = existing[0]?.imageUrl;
 
     const file = req.files.file;
-    const imageUrl = await uploadFile(file, 'products');
+    const imageUrl = await uploadFile(file, 'products', { tenantId });
 
     // Update database
     await db.query(`UPDATE product SET imageUrl = ? WHERE id = ? AND tenantId = ?`, [imageUrl, id, tenantId]);
