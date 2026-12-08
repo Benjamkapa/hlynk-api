@@ -697,6 +697,11 @@ export const getPublicOrderStatus = async (req, res) => {
             await db.query(`UPDATE sale SET status = 0, mpesaReceipt = ?, updatedAt = NOW() WHERE id = ?`, [mpesaReceipt, sale.id]);
             await db.query(`UPDATE payment SET status = 0, mpesaReceipt = ?, updatedAt = NOW() WHERE reference = ? OR mpesaRequestId = ?`, [mpesaReceipt, sale.id, sale.mpesaRequestId]);
             await db.query(`UPDATE request SET status = 'CONFIRMED', updatedAt = NOW() WHERE message LIKE ? OR id = ?`, [`%${sale.id}%`, sale.id]);
+            import('./sales.js')
+              .then(({ dispatchSaleReceiptEmails }) =>
+                dispatchSaleReceiptEmails({ tenantId: sale.tenantId, saleId: sale.id })
+              )
+              .catch(() => {});
           } else if (resultCode === '1032' || resultDesc.toLowerCase().includes('cancel')) {
             // Explicit User Cancellation on phone
             status = 3; // CANCELLED

@@ -5,6 +5,7 @@ import { initiateKcbStkPush } from '../utils/kcb.js';
 import { decrypt } from '../utils/encryption.js';
 import { pushSaleToEtims } from './etims.js';
 import { sendPushToTenant, createAdminNotification } from './notifications.js';
+import { sendSaleReceiptEmail } from '../utils/email.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -135,9 +136,91 @@ export const listSales = async (req, res) => {
   }
 };
 
+const resolveProviderBrand = async (tenantId) => {
+  const [[row]] = await db.query(
+    `
+      SELECT t.businessName, pr.photoUrl, pr.operationalSettings,
+        (SELECT u.email FROM user u WHERE u.tenantId = t.id AND u.role = 'PROVIDER' AND u.email IS NOT NULL AND u.email != '' ORDER BY u.createdAt ASC LIMIT 1) AS providerEmail,
+        (SELECT u.name FROM user u WHERE u.tenantId = t.id AND u.role = 'PROVIDER' AND u.email IS NOT NULL AND u.email != '' ORDER BY u.createdAt ASC LIMIT 1) AS providerOwnerName
+      FROM tenant t
+      LEFT JOIN provider pr ON pr.tenantId = t.id
+      WHERE t.id = ?
+      LIMIT 1
+    `,
+    [tenantId]
+  );
+  if (!row) return { businessName: 'hlynk Store', logoUrl: null, providerEmail: null, providerOwnerName: null };
+  let logoUrl = null;
+  if (row.operationalSettings) {
+    try {
+      const ops = typeof row.operationalSettings === 'string'
+        ? JSON.parse(row.operationalSettings)
+        : row.operationalSettings;
+      logoUrl = ops?.logoUrl || null;
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+  if (!logoUrl && row.photoUrl) logoUrl = row.photoUrl;
+  return {
+    businessName: row.businessName || 'hlynk Store',
+    logoUrl,
+    providerEmail: row.providerEmail || null,
+    providerOwnerName: row.providerOwnerName || null,
+  };
+};
+
+export const dispatchSaleReceiptEmails = async ({ tenantId, saleId, overrideCustomerEmail = null }) => {
+  try {
+    const [[saleRow]] = await db.query(
+      `
+        SELECT s.*, cust.email AS customerEmail, u.name AS userName
+        FROM sale s
+        LEFT JOIN user cust ON cust.id = s.customerId
+        LEFT JOIN user u ON u.id = s.userId
+        WHERE s.id = ? AND s.tenantId = ?
+        LIMIT 1
+      `,
+      [saleId, tenantId]
+    );
+    if (!saleRow) return;
+
+    const [items] = await db.query(`SELECT * FROM saleitem WHERE saleId = ?`, [saleId]);
+    saleRow.items = items;
+
+    const brand = await resolveProviderBrand(tenantId);
+    const cleanCustomerEmail = (overrideCustomerEmail || saleRow.customerEmail || '').trim();
+
+    if (brand.providerEmail) {
+      await sendSaleReceiptEmail({
+        email: brand.providerEmail,
+        recipientName: brand.providerOwnerName || brand.businessName,
+        businessName: brand.businessName,
+        logoUrl: brand.logoUrl,
+        sale: saleRow,
+        isProviderCopy: true,
+      }).catch((err) => console.error('[SALE-EMAIL-PROVIDER] Warning:', err.message));
+    }
+
+    if (cleanCustomerEmail && cleanCustomerEmail.toLowerCase() !== String(brand.providerEmail || '').toLowerCase()) {
+      await sendSaleReceiptEmail({
+        email: cleanCustomerEmail,
+        recipientName: saleRow.customerName || 'Customer',
+        businessName: brand.businessName,
+        logoUrl: brand.logoUrl,
+        sale: saleRow,
+        isProviderCopy: false,
+      }).catch((err) => console.error('[SALE-EMAIL-CUSTOMER] Warning:', err.message));
+    }
+  } catch (err) {
+    console.error('[DISPATCH-SALE-EMAILS] Error:', err.message);
+  }
+};
+
 export const createSale = async (req, res) => {
   const { tenantId, userId } = req.user;
-  let { items, totalAmount, paymentMethod, status, mpesaRequestId, customerId, customerName, customerPhone, source } = req.body;
+  let { items, totalAmount, paymentMethod, status, mpesaRequestId, customerId, customerName, customerPhone, customerEmail, source } = req.body;
+  const cleanCustomerEmail = typeof customerEmail === 'string' && customerEmail.includes('@') ? customerEmail.trim() : null;
   const clientIp = req.ip;
 
   const connection = await db.getConnection();
@@ -164,11 +247,18 @@ export const createSale = async (req, res) => {
           // 3. Truly new user - Create them
           customerId = ulid();
           await connection.query(
-            `INSERT INTO user (id, tenantId, name, phone, role, passwordHash, phoneVerified, isActive, createdAt, updatedAt) VALUES (?, ?, ?, ?, 'CUSTOMER', '', 0, 1, NOW(), NOW())`,
-            [customerId, tenantId, customerName || 'Walk-in Customer', customerPhone]
+            `INSERT INTO user (id, tenantId, name, phone, email, role, passwordHash, phoneVerified, isActive, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, 'CUSTOMER', '', 0, 1, NOW(), NOW())`,
+            [customerId, tenantId, customerName || 'Walk-in Customer', customerPhone, cleanCustomerEmail]
           );
         }
       }
+    }
+
+    if (customerId && cleanCustomerEmail) {
+      await connection.query(
+        `UPDATE user SET email = COALESCE(NULLIF(email, ''), ?), updatedAt = NOW() WHERE id = ?`,
+        [cleanCustomerEmail, customerId]
+      ).catch(() => {});
     }
 
     const saleId = ulid();
@@ -281,12 +371,19 @@ export const createSale = async (req, res) => {
       }).catch(aErr => console.error('[ADMIN-SALE-PUSH] Skipped:', aErr.message));
     }
 
-    // ─── eTIMS Auto-Push (fire-and-forget, never blocks the sale) ───
+    // ─── eTIMS Auto-Push & Receipt Email (fire-and-forget, never blocks the sale) ───
     // Only push immediately for completed sales (status=0 = paid).
     if (status === 0 || status === undefined || status === null) {
       setImmediate(() => {
         pushSaleToEtims(tenantId, saleId).catch(err =>
           console.error(`[eTIMS] Background push failed for sale ${saleId}:`, err.message)
+        );
+        dispatchSaleReceiptEmails({
+          tenantId,
+          saleId,
+          overrideCustomerEmail: cleanCustomerEmail,
+        }).catch(err =>
+          console.error(`[SALE-EMAIL] Background receipt email failed for sale ${saleId}:`, err.message)
         );
       });
     }
@@ -304,16 +401,71 @@ export const getSaleDetails = async (req, res) => {
   const { tenantId } = req.user;
   const { id } = req.params;
   try {
-    const [sales] = await db.query(`SELECT s.*, u.name as userName FROM sale s LEFT JOIN user u ON s.userId = u.id WHERE s.id = ? AND s.tenantId = ?`, [id, tenantId]);
+    const [sales] = await db.query(
+      `
+        SELECT s.*, u.name as userName, cust.email as customerEmail
+        FROM sale s
+        LEFT JOIN user u ON s.userId = u.id
+        LEFT JOIN user cust ON s.customerId = cust.id
+        WHERE s.id = ? AND s.tenantId = ?
+      `,
+      [id, tenantId]
+    );
     if (sales.length === 0) return res.status(404).json({ success: false, message: 'Sale not found' });
     
     const sale = sales[0];
     const [items] = await db.query(`SELECT * FROM saleitem WHERE saleId = ?`, [id]);
     sale.items = items;
+    const brand = await resolveProviderBrand(tenantId);
+    sale.businessName = brand.businessName;
+    sale.logoUrl = brand.logoUrl;
+    sale.user = { name: sale.userName || 'Operator' };
     
     return res.json({ success: true, data: sale });
   } catch (err) {
     return res.status(500).json({ success: false, message: 'Failed to fetch sale details' });
+  }
+};
+
+export const shareSaleReceiptEmail = async (req, res) => {
+  const { tenantId } = req.user;
+  const { id } = req.params;
+  const targetEmail = String(req.body?.email || '').trim();
+
+  if (!targetEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(targetEmail)) {
+    return res.status(400).json({ success: false, message: 'Please provide a valid email address.' });
+  }
+
+  try {
+    const [sales] = await db.query(
+      `SELECT s.*, u.name as userName FROM sale s LEFT JOIN user u ON s.userId = u.id WHERE s.id = ? AND s.tenantId = ? LIMIT 1`,
+      [id, tenantId]
+    );
+    if (sales.length === 0) {
+      return res.status(404).json({ success: false, message: 'Sale not found' });
+    }
+
+    const sale = sales[0];
+    const [items] = await db.query(`SELECT * FROM saleitem WHERE saleId = ?`, [id]);
+    sale.items = items;
+    const brand = await resolveProviderBrand(tenantId);
+
+    const result = await sendSaleReceiptEmail({
+      email: targetEmail,
+      recipientName: sale.customerName || 'Customer',
+      businessName: brand.businessName,
+      logoUrl: brand.logoUrl,
+      sale,
+      isProviderCopy: false,
+    });
+
+    if (!result?.success) {
+      return res.status(500).json({ success: false, message: result?.error || 'Failed to send receipt email' });
+    }
+
+    return res.json({ success: true, message: `Receipt sent to ${targetEmail}` });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to send receipt email' });
   }
 };
 

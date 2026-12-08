@@ -518,6 +518,112 @@ export const sendInactivityReminderEmail = async ({ email, name, businessName, d
   });
 };
 
+export const sendSaleReceiptEmail = async ({
+  email,
+  recipientName,
+  businessName = 'hlynk Store',
+  logoUrl = null,
+  sale,
+  isProviderCopy = false,
+}) => {
+  if (!email || !sale) return { skipped: true, reason: 'Missing email or sale' };
+
+  const safeBiz = esc(businessName || 'hlynk Store');
+  const receiptNo = esc(String(sale.id || '').slice(-8).toUpperCase() || 'RECEIPT');
+  const items = Array.isArray(sale.items) ? sale.items : [];
+  const totalAmount = Number(sale.totalAmount || 0);
+  const netAmount = totalAmount / 1.16;
+  const vatAmount = totalAmount - netAmount;
+  const createdStr = new Date(sale.createdAt || Date.now()).toLocaleString('en-KE', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+
+  const itemRowsHtml = items
+    .map((item) => {
+      const qty = Number(item.quantity || 1);
+      const price = Number(item.price || 0);
+      const lineTotal = qty * price;
+      return `
+        <tr>
+          <td style="padding:8px 0;border-bottom:1px dashed #e2e8f0;color:#0f172a;font-size:13px;">${esc(item.name || 'Item')}</td>
+          <td style="padding:8px 6px;border-bottom:1px dashed #e2e8f0;text-align:center;color:#475569;font-size:13px;">${qty}</td>
+          <td style="padding:8px 6px;border-bottom:1px dashed #e2e8f0;text-align:right;color:#475569;font-size:13px;">KES ${price.toLocaleString()}</td>
+          <td style="padding:8px 0;border-bottom:1px dashed #e2e8f0;text-align:right;font-weight:700;color:#0f172a;font-size:13px;">KES ${lineTotal.toLocaleString()}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  const logoBlock = logoUrl
+    ? `<div style="text-align:center;margin-bottom:12px;"><img src="${esc(logoUrl)}" alt="${safeBiz}" style="max-height:56px;max-width:160px;object-fit:contain;border-radius:10px;" /></div>`
+    : '';
+
+  const bodyHtml = `
+    ${logoBlock}
+    ${badge(isProviderCopy ? 'info' : 'success', isProviderCopy ? 'Sale Receipt Copy' : 'Official Receipt')}
+    <p>Hi ${esc(recipientName || (isProviderCopy ? businessName : 'Customer'))},</p>
+    <p>${
+      isProviderCopy
+        ? `A sale of <strong>KES ${totalAmount.toLocaleString()}</strong> was just recorded at <strong>${safeBiz}</strong>.`
+        : `Thank you for your purchase from <strong>${safeBiz}</strong>. Here is your official receipt.`
+    }</p>
+    <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;padding:16px;margin:16px 0;">
+      <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:10px;font-size:12px;color:#475569;">
+        <tr>
+          <td><strong>Receipt:</strong> #${receiptNo}</td>
+          <td align="right"><strong>Date:</strong> ${esc(createdStr)}</td>
+        </tr>
+        <tr>
+          <td style="padding-top:4px;"><strong>Customer:</strong> ${esc(sale.customerName || 'Walk-in')}</td>
+          <td align="right" style="padding-top:4px;"><strong>Method:</strong> ${esc(sale.paymentMethod || 'CASH')}</td>
+        </tr>
+      </table>
+      <table width="100%" cellspacing="0" cellpadding="0" style="border-top:1px solid #cbd5e1;margin-top:8px;">
+        <thead>
+          <tr>
+            <th align="left" style="padding:8px 0;font-size:11px;color:#64748b;text-transform:uppercase;">Item</th>
+            <th align="center" style="padding:8px 6px;font-size:11px;color:#64748b;text-transform:uppercase;">Qty</th>
+            <th align="right" style="padding:8px 6px;font-size:11px;color:#64748b;text-transform:uppercase;">Price</th>
+            <th align="right" style="padding:8px 0;font-size:11px;color:#64748b;text-transform:uppercase;">Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${itemRowsHtml}
+        </tbody>
+      </table>
+      <table width="100%" cellspacing="0" cellpadding="0" style="margin-top:12px;font-size:12px;color:#475569;">
+        <tr>
+          <td>Net Total</td>
+          <td align="right">KES ${netAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+        </tr>
+        <tr>
+          <td style="padding-top:4px;">16.0% VAT</td>
+          <td align="right" style="padding-top:4px;">KES ${vatAmount.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+        </tr>
+        <tr>
+          <td style="padding-top:10px;border-top:2px solid #0f172a;font-size:15px;font-weight:800;color:#0f172a;">Total Paid</td>
+          <td align="right" style="padding-top:10px;border-top:2px solid #0f172a;font-size:15px;font-weight:800;color:#0D4A3E;">KES ${totalAmount.toLocaleString()}</td>
+        </tr>
+      </table>
+    </div>
+  `;
+
+  const html = renderEmailLayout({
+    title: `${businessName} — Receipt #${receiptNo}`,
+    bodyHtml,
+    ctaText: isProviderCopy ? 'View Sales History' : undefined,
+    ctaUrl: isProviderCopy ? 'https://hlynk.co.ke/dashboard/sales-history' : undefined,
+    footerNote: `Issued by ${businessName} via hlynk.`,
+  });
+
+  return sendEmail({
+    to: email,
+    subject: `${isProviderCopy ? '[Sale Copy] ' : ''}Receipt #${receiptNo} from ${businessName} (KES ${totalAmount.toLocaleString()})`,
+    html,
+  });
+};
+
 export default {
   sendEmail,
   sendWelcomeEmail,
@@ -526,5 +632,6 @@ export default {
   sendBroadcastEmail,
   sendAccountDeletedEmail,
   sendInactivityReminderEmail,
+  sendSaleReceiptEmail,
   getTransporter,
 };
