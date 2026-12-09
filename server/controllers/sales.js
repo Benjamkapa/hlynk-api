@@ -191,16 +191,16 @@ export const dispatchSaleReceiptEmails = async ({ tenantId, saleId, overrideCust
     const brand = await resolveProviderBrand(tenantId);
     const cleanCustomerEmail = (overrideCustomerEmail || saleRow.customerEmail || '').trim();
 
-    if (brand.providerEmail) {
-      await sendSaleReceiptEmail({
-        email: brand.providerEmail,
-        recipientName: brand.providerOwnerName || brand.businessName,
-        businessName: brand.businessName,
-        logoUrl: brand.logoUrl,
-        sale: saleRow,
-        isProviderCopy: true,
-      }).catch((err) => console.error('[SALE-EMAIL-PROVIDER] Warning:', err.message));
-    }
+    // if (brand.providerEmail) {
+    //   await sendSaleReceiptEmail({
+    //     email: brand.providerEmail,
+    //     recipientName: brand.providerOwnerName || brand.businessName,
+    //     businessName: brand.businessName,
+    //     logoUrl: brand.logoUrl,
+    //     sale: saleRow,
+    //     isProviderCopy: true,
+    //   }).catch((err) => console.error('[SALE-EMAIL-PROVIDER] Warning:', err.message));
+    // }
 
     if (cleanCustomerEmail && cleanCustomerEmail.toLowerCase() !== String(brand.providerEmail || '').toLowerCase()) {
       await sendSaleReceiptEmail({
