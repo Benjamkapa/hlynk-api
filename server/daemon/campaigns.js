@@ -692,5 +692,5 @@ export const startCampaignDaemon = () => {
     );
   }, 15_000);
 
-  console.log('📅 [Campaign Daemon] Scheduled daily holiday & provider anniversary campaigns (08:00 AM EAT)');
+  // console.log('📅 [Campaign Daemon] Scheduled daily holiday & provider anniversary campaigns (08:00 AM EAT)');
 };
