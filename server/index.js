@@ -51,6 +51,7 @@ import { startSubscriptionDaemon } from "./daemon/subscriptions.js";
 import { startEtimsDaemon } from "./daemon/etims.js";
 import { startPayoutDaemon } from "./daemon/payouts.js";
 import { startBackupDaemon } from "./daemon/backup.js";
+import { startCampaignDaemon } from "./daemon/campaigns.js";
 import { db, runAutoMigrations } from "./dbms/mysql.js";
 import { initStorage, minioClient } from "./utils/storage.js";
 import { fixResourceImages } from "./scripts/fix_resource_images.js";
@@ -732,6 +733,7 @@ const startServer = async () => {
         startEtimsDaemon();
         startPayoutDaemon();
         startBackupDaemon();
+        startCampaignDaemon();
       } catch (daemonErr) {
         console.error('⚠️ [Daemon Startup Error]:', daemonErr.message);
         notifyAdminsOfError({

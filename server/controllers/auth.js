@@ -6,7 +6,8 @@ import { ulid } from 'ulid';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createAdminNotification } from './notifications.js';
+import { createAdminNotification, sendPushToAdmins } from './notifications.js';
+import { sendSecurityOtpEmail } from '../utils/email.js';
 import { logSessionLogin, logSessionLogout, logSessionRefresh, logSessionAlert } from '../utils/sessionLogger.js';
 import { isAdminIPAuthorized } from '../middleware/ipWhitelist.js';
 import { validateKenyanPhone } from '../utils/phone.js';
@@ -21,6 +22,75 @@ const JWT_EXPIRES_IN = params.jwt_expires_in || '7d';   // 7 days for stable, pe
 const REFRESH_EXPIRES_IN = params.refresh_expires_in || '60d'; // 60 days
 
 const IS_PROD = params.env !== 'LOCAL';
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const otpStore = new Map();
+
+const maskEmail = (email = '') => {
+  const [local, domain] = String(email).split('@');
+  if (!local || !domain) return email;
+  const visible = local.slice(0, 2);
+  return `${visible}${'*'.repeat(Math.max(2, local.length - 2))}@${domain}`;
+};
+
+const hashOtp = (code) =>
+  crypto.createHash('sha256').update(`${code}:${JWT_SECRET}`).digest('hex');
+
+const createOtpChallenge = ({ userId, email, role, purpose, extra = {} }) => {
+  if (otpStore.size > 2000) {
+    const now = Date.now();
+    for (const [k, v] of otpStore.entries()) {
+      if (v.expiresAt <= now) otpStore.delete(k);
+    }
+  }
+  const challengeId = crypto.randomBytes(24).toString('hex');
+  const code = String(crypto.randomInt(100000, 1000000));
+  otpStore.set(challengeId, {
+    userId,
+    email,
+    role,
+    purpose,
+    extra,
+    codeHash: hashOtp(code),
+    attempts: 0,
+    lastSentAt: Date.now(),
+    expiresAt: Date.now() + OTP_TTL_MS,
+  });
+  return { challengeId, code };
+};
+
+const verifyOtpChallenge = ({ challengeId, code, purpose, userId = null }) => {
+  const entry = otpStore.get(challengeId);
+  if (!entry || entry.purpose !== purpose) {
+    return { ok: false, status: 400, message: 'Verification session expired. Please request a new code.' };
+  }
+  if (userId && String(entry.userId) !== String(userId)) {
+    return { ok: false, status: 403, message: 'Verification session does not match current user.' };
+  }
+  if (Date.now() > entry.expiresAt) {
+    otpStore.delete(challengeId);
+    return { ok: false, status: 400, message: 'Verification code expired. Please request a new one.' };
+  }
+  if (entry.attempts >= OTP_MAX_ATTEMPTS) {
+    otpStore.delete(challengeId);
+    return { ok: false, status: 429, message: 'Too many incorrect attempts. Please request a new code.' };
+  }
+
+  const submittedHash = hashOtp(String(code || '').trim());
+  const a = Buffer.from(submittedHash, 'hex');
+  const b = Buffer.from(entry.codeHash, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    entry.attempts += 1;
+    return {
+      ok: false,
+      status: 400,
+      message: `Invalid verification code (${Math.max(0, OTP_MAX_ATTEMPTS - entry.attempts)} attempts left).`
+    };
+  }
+
+  otpStore.delete(challengeId);
+  return { ok: true, entry };
+};
 
 const slugify = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
@@ -336,15 +406,42 @@ export const googleAuth = async (req, res) => {
     // IP Whitelist blocking is disabled to support roaming/dynamic networks.
     // Existing sessions are NOT killed automatically. Instead, existing admins
     // are notified with details of the new incoming session so they can kill it or leave it be.
-    let priorAdminSessions = [];
     const resolvedIP = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket?.remoteAddress || ipAddress || 'Unknown';
 
     if (user.role === 'SUPER_ADMIN') {
-      const [existingSessions] = await db.query(
-        `SELECT id FROM session WHERE userId = ? AND isActive = 1`,
-        [user.id]
-      );
-      priorAdminSessions = existingSessions || [];
+      if (!user.email) {
+        return res.status(400).json({ success: false, message: 'Admin account has no email configured for OTP verification.' });
+      }
+      const { challengeId, code } = createOtpChallenge({
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+        purpose: 'admin_login',
+        extra: { resolvedIP, userAgent: userAgent || 'Unknown' }
+      });
+
+      const emailRes = await sendSecurityOtpEmail({
+        email: user.email,
+        name: user.name,
+        code,
+        purpose: 'admin_login',
+        expiresMinutes: 10
+      });
+
+      if (!emailRes?.success) {
+        otpStore.delete(challengeId);
+        return res.status(500).json({ success: false, message: 'Failed to send admin verification OTP email. Please check email settings.' });
+      }
+
+      return res.json({
+        success: true,
+        data: {
+          action: 'REQUIRES_ADMIN_OTP',
+          otpToken: challengeId,
+          maskedEmail: maskEmail(user.email),
+          message: `Admin verification code sent to ${maskEmail(user.email)}`
+        }
+      });
     }
 
     let activeModules = [];
@@ -366,38 +463,6 @@ export const googleAuth = async (req, res) => {
       sessionId,
       isNew: false
     });
-
-    // Notify existing admin about concurrent session so they can kill it or leave it be
-    if (user.role === 'SUPER_ADMIN' && priorAdminSessions.length > 0) {
-      try {
-        const { parseDevice } = await import('../utils/sessionLogger.js');
-        const device = parseDevice(userAgent);
-
-        await createAdminNotification({
-          title: '⚠️ New Admin Session Active',
-          message: `A new admin login for ${user.email} from IP ${resolvedIP} (${device.summary}) was initiated. Your existing session is still active. Review or terminate this new session if unrecognized.`,
-          type: 'security',
-          data: {
-            url: '/admin/user-operations',
-            sessionId,
-            ip: resolvedIP
-          }
-        });
-
-        await db.query(`
-          INSERT INTO activitylog (id, tenantId, userId, action, logName, details, ipAddress, createdAt)
-          VALUES (?, ?, ?, 'Concurrent Admin Login Alert', 'Security', ?, ?, NOW())
-        `, [
-          ulid(),
-          user.tenantId || 'SYSTEM',
-          user.id,
-          `Concurrent admin login for ${user.email} from IP ${resolvedIP} (${device.summary}). Prior ${priorAdminSessions.length} active session(s) were kept alive.`,
-          resolvedIP
-        ]);
-      } catch (err) {
-        console.error('[SECURITY] Failed to dispatch concurrent session alert:', err.message);
-      }
-    }
 
     let logoUrl = null;
     if (user.operationalSettings) {
@@ -605,4 +670,211 @@ export const refresh = async (req, res) => {
   } catch (err) {
     return res.status(401).json({ success: false, message: 'Invalid refresh token' });
   }
+};
+
+export const verifyAdminOtp = async (req, res) => {
+  const { otpToken, otp } = req.body || {};
+  const check = verifyOtpChallenge({ challengeId: otpToken, code: otp, purpose: 'admin_login' });
+  if (!check.ok) {
+    return res.status(check.status).json({ success: false, message: check.message });
+  }
+
+  try {
+    const { entry } = check;
+    const [userRows] = await db.query(`
+      SELECT u.*, t.isActive as tenantIsActive, t.slug as tenantSlug, t.businessName, t.businessType, t.activeModules, t.referralCode,
+             p.category, p.operationalSettings, p.photoUrl as providerPhotoUrl,
+             s.planName, s.status, s.trialEndDate, s.endDate, s.customMonthlyPrice, s.billingNote
+      FROM user u
+      JOIN tenant t ON u.tenantId = t.id
+      LEFT JOIN provider p ON p.tenantId = t.id
+      LEFT JOIN subscription s ON s.tenantId = t.id
+      WHERE u.id = ?
+      LIMIT 1
+    `, [entry.userId]);
+
+    const user = userRows?.[0];
+    if (!user || user.role !== 'SUPER_ADMIN') {
+      return res.status(403).json({ success: false, message: 'Admin account not found.' });
+    }
+    if (user.isActive === 0 || !user.tenantIsActive) {
+      return res.status(403).json({ success: false, message: 'Account inactive, contact admin for assistance.' });
+    }
+
+    const resolvedIP = entry.extra?.resolvedIP || req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket?.remoteAddress || req.ip || 'Unknown';
+    const userAgent = entry.extra?.userAgent || req.get('user-agent') || 'Unknown';
+
+    const [priorAdminSessions] = await db.query(
+      `SELECT id FROM session WHERE userId = ? AND isActive = 1`,
+      [user.id]
+    );
+
+    const { accessToken, refreshToken, sessionId } = await issueTokens(user, res, userAgent, resolvedIP);
+
+    logSessionLogin({
+      user,
+      tenant: { id: user.tenantId, businessName: user.businessName },
+      ipAddress: resolvedIP,
+      userAgent,
+      sessionId,
+      isNew: false
+    });
+
+    if (priorAdminSessions && priorAdminSessions.length > 0) {
+      try {
+        const { parseDevice } = await import('../utils/sessionLogger.js');
+        const device = parseDevice(userAgent);
+        await sendPushToAdmins({
+          title: '⚠️ New Admin Session Active',
+          body: `A new admin login for ${user.email} from IP ${resolvedIP} (${device.summary}) was initiated. Your existing session is still active. Review or terminate this new session if unrecognized.`,
+          type: 'security',
+          data: { url: '/admin/user-operations', sessionId, ip: resolvedIP }
+        });
+      } catch (err) {
+        console.error('[SECURITY] Failed to dispatch concurrent session alert:', err.message);
+      }
+    }
+
+    let activeModules = [];
+    try {
+      activeModules = typeof user.activeModules === 'string' ? JSON.parse(user.activeModules) : (user.activeModules || []);
+    } catch (_) { activeModules = []; }
+    if (!Array.isArray(activeModules) || activeModules.length === 0) activeModules = ['POS'];
+
+    let logoUrl = null;
+    if (user.operationalSettings) {
+      try {
+        const ops = typeof user.operationalSettings === 'string' ? JSON.parse(user.operationalSettings) : user.operationalSettings;
+        logoUrl = ops?.logoUrl || null;
+      } catch (_) {}
+    }
+    if (!logoUrl && user.providerPhotoUrl) logoUrl = user.providerPhotoUrl;
+
+    return res.json({
+      success: true,
+      data: {
+        accessToken,
+        refreshToken,
+        user: {
+          ...user,
+          logoUrl,
+          activeModules,
+          subscription: {
+            planName: user.planName,
+            status: user.status,
+            trialEndDate: user.trialEndDate,
+            endDate: user.endDate,
+            customMonthlyPrice: user.customMonthlyPrice != null ? Number(user.customMonthlyPrice) : null,
+            billingNote: user.billingNote || null
+          },
+          permissions: typeof user.permissions === 'string' ? JSON.parse(user.permissions) : user.permissions || []
+        }
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+export const resendAdminOtp = async (req, res) => {
+  const { otpToken } = req.body || {};
+  const existing = otpStore.get(otpToken);
+  if (!existing || existing.purpose !== 'admin_login' || Date.now() > existing.expiresAt) {
+    return res.status(400).json({ success: false, message: 'Verification session expired. Please sign in with Google again.' });
+  }
+  if (Date.now() - existing.lastSentAt < 25_000) {
+    return res.status(429).json({ success: false, message: 'Please wait a few seconds before requesting another code.' });
+  }
+
+  const newCode = String(crypto.randomInt(100000, 1000000));
+  existing.codeHash = hashOtp(newCode);
+  existing.attempts = 0;
+  existing.lastSentAt = Date.now();
+  existing.expiresAt = Date.now() + OTP_TTL_MS;
+
+  const emailRes = await sendSecurityOtpEmail({
+    email: existing.email,
+    name: 'Admin',
+    code: newCode,
+    purpose: 'admin_login',
+    expiresMinutes: 10
+  });
+
+  if (!emailRes?.success) {
+    return res.status(500).json({ success: false, message: 'Failed to resend verification email.' });
+  }
+
+  return res.json({
+    success: true,
+    data: { maskedEmail: maskEmail(existing.email), message: `New code sent to ${maskEmail(existing.email)}` }
+  });
+};
+
+export const sendSettingsOtp = async (req, res) => {
+  try {
+    const [rows] = await db.query(
+      `SELECT id, name, email, role FROM user WHERE id = ? LIMIT 1`,
+      [req.user.userId]
+    );
+    const user = rows?.[0];
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User account not found.' });
+    }
+    if (!user.email) {
+      return res.status(400).json({ success: false, message: 'No email address is associated with this account.' });
+    }
+
+    const { challengeId, code } = createOtpChallenge({
+      userId: user.id,
+      email: user.email,
+      role: user.role,
+      purpose: 'provider_settings'
+    });
+
+    const emailRes = await sendSecurityOtpEmail({
+      email: user.email,
+      name: user.name,
+      code,
+      purpose: 'provider_settings',
+      expiresMinutes: 10
+    });
+
+    if (!emailRes?.success) {
+      otpStore.delete(challengeId);
+      return res.status(500).json({ success: false, message: 'Failed to send verification code to your email.' });
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        otpToken: challengeId,
+        maskedEmail: maskEmail(user.email),
+        expiresInSeconds: 600,
+        message: `Verification code sent to ${maskEmail(user.email)}`
+      }
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+export const verifySettingsOtp = async (req, res) => {
+  const { otpToken, otp } = req.body || {};
+  const check = verifyOtpChallenge({
+    challengeId: otpToken,
+    code: otp,
+    purpose: 'provider_settings',
+    userId: req.user.userId
+  });
+  if (!check.ok) {
+    return res.status(check.status).json({ success: false, message: check.message });
+  }
+
+  return res.json({
+    success: true,
+    data: {
+      verified: true,
+      unlockExpiresAt: Date.now() + 15 * 60 * 1000
+    }
+  });
 };

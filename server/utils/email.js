@@ -624,6 +624,55 @@ export const sendSaleReceiptEmail = async ({
   });
 };
 
+export const sendSecurityOtpEmail = async ({
+  email,
+  name,
+  code,
+  purpose = 'admin_login',
+  expiresMinutes = 10,
+}) => {
+  const isAdminLogin = purpose === 'admin_login';
+  const title = isAdminLogin
+    ? 'Admin Portal Verification Code'
+    : 'Account & Payment Settings Verification';
+  const greeting = name ? `Hi ${esc(name)},` : 'Hello,';
+  const contextLine = isAdminLogin
+    ? 'Use the 6-digit verification code below to complete your sign-in to the <strong>hlynk Admin Portal</strong>.'
+    : 'Use the 6-digit verification code below to unlock <strong>Account &amp; Profile</strong> and <strong>Payment Gateway</strong> settings on your hlynk account.';
+
+  const bodyHtml = `
+    ${badge('warning', 'Security Verification')}
+    <p>${greeting}</p>
+    <p>${contextLine}</p>
+    <div style="margin:20px 0;padding:18px;border-radius:14px;background:#f8fafc;border:1px dashed #94a3b8;text-align:center;">
+      <div style="font-size:11px;font-weight:700;letter-spacing:0.16em;text-transform:uppercase;color:#64748b;margin-bottom:8px;">
+        One-Time Passcode
+      </div>
+      <div style="font-family:'Courier New',monospace;font-size:30px;font-weight:800;letter-spacing:0.28em;color:#0D4A3E;">
+        ${esc(code)}
+      </div>
+      <div style="margin-top:8px;font-size:12px;color:#64748b;">
+        Expires in ${expiresMinutes} minutes
+      </div>
+    </div>
+    <p style="font-size:12px;color:#64748b;">
+      If you did not request this code, please ignore this email and review your active sessions.
+    </p>
+  `;
+
+  const html = renderEmailLayout({
+    title,
+    bodyHtml,
+    footerNote: 'Never share this verification code with anyone. hlynk support will never ask for it.',
+  });
+
+  return sendEmail({
+    to: email,
+    subject: `${code} is your hlynk ${isAdminLogin ? 'Admin Login' : 'Settings'} verification code`,
+    html,
+  });
+};
+
 export default {
   sendEmail,
   sendWelcomeEmail,
@@ -633,5 +682,6 @@ export default {
   sendAccountDeletedEmail,
   sendInactivityReminderEmail,
   sendSaleReceiptEmail,
+  sendSecurityOtpEmail,
   getTransporter,
 };
