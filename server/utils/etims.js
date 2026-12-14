@@ -139,7 +139,7 @@ export async function initDevice(credentials) {
  * @param {string} credentials.branch_id
  * @param {string} credentials.communication_key
  * @param {string} [credentials.env]
- * @param {object} sale  - The sale object from Hlynk's database
+ * @param {object} sale  - The sale object from hlynk's database
  * @param {string} sale.id
  * @param {number} sale.totalAmount
  * @param {string} [sale.customerName]
