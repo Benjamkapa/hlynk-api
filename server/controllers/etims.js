@@ -35,22 +35,41 @@ async function getProviderCredentials(tenantId) {
 }
 
 // ─────────────────────────────────────────────────────────────
+// Helper: load .pfx Buffer from MinIO or base64 string
+// ─────────────────────────────────────────────────────────────
+async function loadPfxBuffer(certificatePathOrB64) {
+  if (!certificatePathOrB64) return null;
+  if (certificatePathOrB64.startsWith('certs/')) {
+    const stream = await minioClient.getObject(bucketName, certificatePathOrB64);
+    const chunks = [];
+    for await (const chunk of stream) {
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+  return Buffer.from(certificatePathOrB64, 'base64');
+}
+
+// ─────────────────────────────────────────────────────────────
 // POST /api/v1/etims/credentials
 // Save (or update) provider's KRA eTIMS credentials
 // ─────────────────────────────────────────────────────────────
 export const saveCredentials = async (req, res) => {
   const { tenantId } = req.user;
-  const { kra_pin, branch_id = '00', device_serial_number, cert_password, certificate_b64, env = 'sandbox' } = req.body;
-
-  if (!kra_pin || !device_serial_number || !cert_password || !certificate_b64) {
-    return res.status(400).json({ success: false, message: 'KRA PIN, Device Serial Number, Certificate, and Password are required.' });
-  }
+  const { kra_pin, branch_id = '00', device_serial_number, cu_number = null, cert_password, certificate_b64, env = 'sandbox' } = req.body;
 
   try {
-    const encryptedPwd = encrypt(cert_password);
+    const existing = await getProviderCredentials(tenantId);
+
+    if (!kra_pin || !device_serial_number) {
+      return res.status(400).json({ success: false, message: 'KRA PIN and Device Serial Number are required.' });
+    }
+
+    const effectivePassword = cert_password || existing?.cert_password || null;
+    const encryptedPwd = effectivePassword ? encrypt(effectivePassword) : null;
     
-    // Store Certificate in MinIO instead of Database blob
-    let storedCertPath = certificate_b64;
+    // Store Certificate in MinIO if provided (optional for standard OSCU onboarding)
+    let storedCertPath = existing?.certificate_b64 || null;
     if (certificate_b64 && !certificate_b64.startsWith('certs/')) {
         const buffer = Buffer.from(certificate_b64, 'base64');
         const fileName = `certs/${tenantId}-${Date.now()}.pfx`;
@@ -62,19 +81,20 @@ export const saveCredentials = async (req, res) => {
     }
 
     await db.query(`
-      INSERT INTO etims_credentials (provider_id, kra_pin, branch_id, device_serial_number, cert_password, certificate_b64, env, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NOW(), NOW())
+      INSERT INTO etims_credentials (provider_id, kra_pin, branch_id, device_serial_number, cu_number, cert_password, certificate_b64, env, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NOW(), NOW())
       ON DUPLICATE KEY UPDATE
         kra_pin              = VALUES(kra_pin),
         branch_id            = VALUES(branch_id),
         device_serial_number = VALUES(device_serial_number),
+        cu_number            = VALUES(cu_number),
         cert_password        = VALUES(cert_password),
         certificate_b64      = VALUES(certificate_b64),
         env                  = VALUES(env),
         status               = 'pending',
         cmc_key              = NULL,
         updated_at           = NOW()
-    `, [tenantId, kra_pin.toUpperCase(), branch_id, device_serial_number, encryptedPwd, storedCertPath, env]);
+    `, [tenantId, kra_pin.toUpperCase().trim(), branch_id.trim() || '00', device_serial_number.trim(), cu_number ? String(cu_number).trim() : null, encryptedPwd, storedCertPath, env]);
 
     return res.json({ success: true, message: 'Credentials saved. Proceed to initialize device with KRA.' });
   } catch (err) {
@@ -90,7 +110,7 @@ export const getCredentials = async (req, res) => {
   const { tenantId } = req.user;
   try {
     const [rows] = await db.query(
-      `SELECT id, provider_id, kra_pin, branch_id, device_serial_number, env, status, created_at, updated_at FROM etims_credentials WHERE provider_id = ? LIMIT 1`,
+      `SELECT id, provider_id, kra_pin, branch_id, device_serial_number, cu_number, env, status, created_at, updated_at FROM etims_credentials WHERE provider_id = ? LIMIT 1`,
       [tenantId]
     );
     if (!rows.length) {
@@ -115,11 +135,16 @@ export const initializeDevice = async (req, res) => {
       return res.status(404).json({ success: false, message: 'No eTIMS credentials found. Please save credentials first.' });
     }
 
+    const pfxBuffer = await loadPfxBuffer(creds.certificate_b64).catch(() => null);
+
     const result = await initDevice({
       kra_pin:              creds.kra_pin,
       branch_id:            creds.branch_id,
       device_serial_number: creds.device_serial_number,
+      cu_number:            creds.cu_number || null,
       env:                  creds.env || 'sandbox',
+      pfxBuffer,
+      certPassword:         creds.cert_password,
     });
 
     await db.query(`
@@ -262,13 +287,14 @@ export async function pushSaleToEtims(tenantId, saleId) {
   let errorMessage  = null;
 
   try {
+    const pfxBuffer = await loadPfxBuffer(creds.certificate_b64).catch(() => null);
     const result = await submitInvoice(
       {
         kra_pin:           creds.kra_pin,
         branch_id:         creds.branch_id,
         communication_key: creds.cmc_key,
-        cert_password:     creds.cert_password,
-        certificate_b64:   creds.certificate_b64,
+        certPassword:      creds.cert_password,
+        pfxBuffer,
         env:               creds.env || 'sandbox',
       },
       sale,

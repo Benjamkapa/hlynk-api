@@ -14,6 +14,8 @@
  *   Production: https://etims-api.kra.go.ke
  */
 
+import https from 'node:https';
+
 const ETIMS_ENDPOINTS = {
   sandbox:    'https://etims-api-sbx.kra.go.ke',
   production: 'https://etims-api.kra.go.ke',
@@ -42,43 +44,92 @@ function formatKraDate(date = new Date()) {
 
 /**
  * Low-level HTTP POST to the KRA eTIMS API.
+ * Uses node:https with mTLS (.pfx) when pfxBuffer is provided; otherwise uses fetch.
  * @param {string} env  - 'sandbox' | 'production'
  * @param {string} path - API path
  * @param {object} body - JSON payload
- * @param {string} [cmcKey] - Communication Key (required after device init)
+ * @param {string|null} [cmcKey] - Communication Key (required after device init)
+ * @param {{ pfxBuffer?: Buffer|null, certPassword?: string|null }} [tls] - Optional client certificate
  */
-async function kraPost(env, path, body, cmcKey = null) {
+async function kraPost(env, path, body, cmcKey = null, tls = {}) {
   const baseUrl = ETIMS_ENDPOINTS[env] || ETIMS_ENDPOINTS.sandbox;
   const url = `${baseUrl}${path}`;
+  const payloadStr = JSON.stringify(body);
 
   const headers = {
     'Content-Type': 'application/json',
     'Accept':       'application/json',
   };
 
+  // Optional Level-1 Hlynk TIS Integrator token (GavaConnect / KRA developer portal)
+  const integratorToken = process.env.ETIMS_INTEGRATOR_TOKEN;
+  if (integratorToken) {
+    headers['Authorization'] = `Bearer ${integratorToken}`;
+  }
+
   // The communication key, once obtained, is sent as a header on every request
   if (cmcKey) {
     headers['cmcKey'] = cmcKey;
   }
 
-  const response = await fetch(url, {
-    method:  'POST',
-    headers,
-    body:    JSON.stringify(body),
-    // 15-second timeout
-    signal:  AbortSignal.timeout(15000),
-  });
+  let statusCode = 0;
+  let text = '';
 
-  const text = await response.text();
+  if (tls?.pfxBuffer) {
+    const parsedUrl = new URL(url);
+    ({ statusCode, text } = await new Promise((resolve, reject) => {
+      const req = https.request(
+        {
+          hostname: parsedUrl.hostname,
+          port: parsedUrl.port || 443,
+          path: parsedUrl.pathname + parsedUrl.search,
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Length': Buffer.byteLength(payloadStr),
+          },
+          pfx: tls.pfxBuffer,
+          passphrase: tls.certPassword || undefined,
+          timeout: 15000,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () => {
+            resolve({
+              statusCode: res.statusCode || 0,
+              text: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error('KRA eTIMS request timed out after 15s'));
+      });
+      req.on('error', reject);
+      req.write(payloadStr);
+      req.end();
+    }));
+  } else {
+    const response = await fetch(url, {
+      method:  'POST',
+      headers,
+      body:    payloadStr,
+      signal:  AbortSignal.timeout(15000),
+    });
+    statusCode = response.status;
+    text = await response.text();
+  }
+
   let data;
   try {
     data = JSON.parse(text);
   } catch {
-    throw new Error(`KRA returned non-JSON response (HTTP ${response.status}): ${text.slice(0, 200)}`);
+    throw new Error(`KRA returned non-JSON response (HTTP ${statusCode}): ${text.slice(0, 200)}`);
   }
 
-  if (!response.ok) {
-    throw new Error(`KRA API error (HTTP ${response.status}): ${data?.resultMsg || text}`);
+  if (statusCode < 200 || statusCode >= 300) {
+    throw new Error(`KRA API error (HTTP ${statusCode}): ${data?.resultMsg || text}`);
   }
 
   return data;
@@ -97,7 +148,7 @@ async function kraPost(env, path, body, cmcKey = null) {
  * @returns {Promise<{ communicationKey: string, resultCd: string, resultMsg: string }>}
  */
 export async function initDevice(credentials) {
-  const { kra_pin, branch_id = '00', device_serial_number, env = 'sandbox' } = credentials;
+  const { kra_pin, branch_id = '00', device_serial_number, cu_number = null, env = 'sandbox', pfxBuffer = null, certPassword = null } = credentials;
 
   if (!kra_pin || !device_serial_number) {
     throw new Error('KRA PIN and Device Serial Number are required for device initialization.');
@@ -107,9 +158,10 @@ export async function initDevice(credentials) {
     tin:      kra_pin,
     bhfId:    branch_id,
     dvcSrlNo: device_serial_number,
+    ...(cu_number ? { dvcCuNo: cu_number } : {}),
   };
 
-  const result = await kraPost(env, PATHS.initDevice, payload);
+  const result = await kraPost(env, PATHS.initDevice, payload, null, { pfxBuffer, certPassword });
 
   // KRA returns resultCd '000' for success
   if (result.resultCd !== '000') {
@@ -154,6 +206,8 @@ export async function submitInvoice(credentials, sale, invoiceNumber) {
     branch_id = '00',
     communication_key,
     env = 'sandbox',
+    pfxBuffer = null,
+    certPassword = null,
   } = credentials;
 
   if (!communication_key) {
@@ -252,7 +306,7 @@ export async function submitInvoice(credentials, sale, invoiceNumber) {
     salesTrnsItems,
   };
 
-  const result = await kraPost(env, PATHS.submitInvoice, payload, communication_key);
+  const result = await kraPost(env, PATHS.submitInvoice, payload, communication_key, { pfxBuffer, certPassword });
 
   if (result.resultCd !== '000') {
     throw new Error(`KRA Invoice Rejected [${result.resultCd}]: ${result.resultMsg || 'Unknown error'}`);

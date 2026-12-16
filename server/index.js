@@ -588,6 +588,7 @@ const startServer = async () => {
         kra_pin VARCHAR(20) NOT NULL,
         branch_id VARCHAR(50) DEFAULT '00',
         device_serial_number VARCHAR(100) NOT NULL,
+        cu_number VARCHAR(100) DEFAULT NULL,
         certificate_b64 MEDIUMTEXT,
         cert_password VARCHAR(255),
         cmc_key TEXT,
@@ -635,6 +636,11 @@ const startServer = async () => {
       // Ensure env exists
       if (credCols.length && !credCols.some(c => c.Field === 'env')) {
         await db.query("ALTER TABLE etims_credentials ADD COLUMN env VARCHAR(20) DEFAULT 'sandbox' AFTER kra_pin");
+      }
+
+      // Ensure cu_number exists
+      if (credCols.length && !credCols.some(c => c.Field === 'cu_number')) {
+        await db.query("ALTER TABLE etims_credentials ADD COLUMN cu_number VARCHAR(100) DEFAULT NULL AFTER device_serial_number");
       }
 
       // 3. Ensure retry_count exists in invoices
